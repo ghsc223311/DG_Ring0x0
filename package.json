@@ -1,0 +1,29 @@
+{
+  "name": "dg_ring0x0",
+  "version": "1.0.0",
+  "description": "Adaptive Resource Management Agent for openEuler - OS Competition 2026",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ghsc223311/DG_Ring0x0.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/ghsc223311/DG_Ring0x0/issues"
+  },
+  "homepage": "https://github.com/ghsc223311/DG_Ring0x0#readme",
+  "type": "module",
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}
