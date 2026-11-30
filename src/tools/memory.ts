@@ -1,0 +1,56 @@
+
+import { readFile } from "node:fs/promises";
+import { Type } from "typebox";
+import { defineTool } from "@earendil-works/pi-coding-agent";
+
+import { policyCheck } from "../policy/guard.js";
+
+export const getMemoryInfo = defineTool({
+    name: "get_memory_info",
+    label: "Memory Information",
+    description: "Read Linux memory utilization from /proc/meminfo.",
+    parameters: Type.Object({}),
+
+    execute: async () => {
+
+        policyCheck("memory", "get_memory_info");
+
+        const raw = await readFile(
+            "/proc/meminfo",
+            "utf-8"
+        );
+
+        const values = Object.fromEntries(
+            [...raw.matchAll(/^(\w+):\s+(\d+)\s+kB/gm)]
+                .map(match => [
+                    match[1],
+                    Number(match[2])
+                ])
+        );
+
+        const total = values.MemTotal;
+        const available = values.MemAvailable;
+
+        if (!total || available === undefined) {
+            throw new Error("Invalid memory metrics");
+        }
+
+        const data = {
+            totalMB: Math.round(total / 1024),
+            availableMB: Math.round(available / 1024),
+            usedMB: Math.round((total - available) / 1024),
+            usage: Number(
+                ((total - available) / total * 100)
+                    .toFixed(2)
+            )
+        };
+
+        return {
+            content: [{
+                type: "text",
+                text: JSON.stringify(data, null, 2)
+            }],
+            details: data
+        };
+    }
+});
