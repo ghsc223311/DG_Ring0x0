@@ -7,14 +7,14 @@ import { policyCheck } from "../policy/guard.js";
 
 export const getMemoryInfo = defineTool({
     name: "get_memory_info",
-    label: "Memory Information",
-    description: "Read Linux memory utilization from /proc/meminfo.",
+    label: "系统内存信息",
+    description: "通过读取 Linux 的 /proc/meminfo，获取系统总内存、可用内存、已使用内存及内存使用率",
     parameters: Type.Object({}),
 
     execute: async () => {
 
         policyCheck("memory", "get_memory_info");
-
+        // 读取内核提供的memory info 
         const raw = await readFile(
             "/proc/meminfo",
             "utf-8"
@@ -32,9 +32,9 @@ export const getMemoryInfo = defineTool({
         const available = values.MemAvailable;
 
         if (!total || available === undefined) {
-            throw new Error("Invalid memory metrics");
+            throw new Error("内存监测数据无效");
         }
-
+        // 计算内存使用情况
         const data = {
             totalMB: Math.round(total / 1024),
             availableMB: Math.round(available / 1024),

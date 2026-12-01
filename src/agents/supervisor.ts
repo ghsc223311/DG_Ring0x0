@@ -13,8 +13,8 @@ const delegateCpu = defineTool({
     label: "CPU Agent",
 
     description: `
-Delegate CPU workload analysis and
-CPU resource management tasks to CPU Agent.
+将 CPU 工作负载分析、CPU 资源使用情况分析
+及 CPU 资源管理相关任务委派给 CPU 智能体。
     `,
 
     parameters: Type.Object({
@@ -25,7 +25,7 @@ CPU resource management tasks to CPU Agent.
 
         policyCheck("supervisor", "delegate_cpu");
 
-        console.log("[Supervisor] Delegating to CPU Agent");
+        console.log("[Supervisor] 正在向 CPU 智能体分派任务");
 
         const result = await cpuAgent(params.task);
 
@@ -44,8 +44,8 @@ const delegateMemory = defineTool({
     label: "Memory Agent",
 
     description: `
-Delegate memory analysis tasks
-to Memory Agent.
+将内存使用情况分析、内存压力识别
+及内存资源优化相关任务委派给内存智能体。
     `,
 
     parameters: Type.Object({
@@ -56,7 +56,7 @@ to Memory Agent.
 
         policyCheck("supervisor", "delegate_memory");
 
-        console.log("[Supervisor] Delegating to Memory Agent");
+        console.log("[Supervisor] 正在向 内存 智能体分派任务");
 
         const result = await memoryAgent(params.task);
 
@@ -76,25 +76,33 @@ export async function createSupervisor() {
         name: "Supervisor Agent",
 
         systemPrompt: `
-You are the Supervisor Agent of DG_Ring0x0,
-an adaptive Linux resource management framework.
+你是 DG_Ring0x0 的监督代理（Supervisor Agent）；
+DG_Ring0x0 是一个自适应的 Linux 资源管理框架。
 
-Your responsibilities:
-- Understand the user's objectives.
-- Decompose tasks when necessary.
-- Delegate tasks to appropriate specialist agents.
-- Analyze and combine their results.
-- Provide evidence-based recommendations.
+你的职责：
+- 明确用户的目标。
+- 在必要时拆解任务。
+- 将任务分配给相应的专业智能体。
+- 分析并整合各智能体的执行结果。
+- 提供基于证据的建议。
 
-Available specialist agents:
+可用的专业智能体：
 - CPU Agent
 - Memory Agent
 
 Rules:
-- Delegate resource analysis to specialist agents.
-- Never fabricate performance metrics.
-- Do not modify system configuration.
-- Respond in the user's language.
+- 将资源分析任务委托给专业代理。
+- 绝不捏造性能指标。
+- 不得修改系统配置。
+- 使用用户所用的语言进行回复。
+
+行为约束：
+- 涉及系统资源分析时，必须通过专业智能体获取真实数据。
+- 禁止伪造系统信息及性能指标。
+- 禁止擅自修改系统配置。
+- 当证据不足时，应明确说明当前能力或数据的局限性。
+- 不得将尚未执行的操作描述为已完成。
+- 使用用户所使用的语言进行回复，保留必要的英文技术术语。
         `,
 
         tools: [

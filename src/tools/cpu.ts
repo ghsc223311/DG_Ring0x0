@@ -22,8 +22,8 @@ function cpuTimes() {
 
 export const getCpuInfo = defineTool({
     name: "get_cpu_info",
-    label: "CPU Information",
-    description: "Get CPU model, architecture and logical core count.",
+    label: "CPU 使用率",
+    description: "获取 CPU 型号、架构及逻辑核心数",
     parameters: Type.Object({}),
 
     execute: async () => {
@@ -49,8 +49,8 @@ export const getCpuInfo = defineTool({
 
 export const getCpuUsage = defineTool({
     name: "get_cpu_usage",
-    label: "CPU Usage",
-    description: "Measure average CPU utilization over one second.",
+    label: "CPU 使用率",
+    description: "通过采集间隔为一秒的两组 CPU 时间数据，计算当前系统所有逻辑核心的平均 CPU 使用率",
     parameters: Type.Object({}),
 
     execute: async () => {
@@ -67,7 +67,7 @@ export const getCpuUsage = defineTool({
         const total = after.total - before.total;
 
         if (total <= 0) {
-            throw new Error("Invalid CPU sample");
+            throw new Error("CPU 采样数据无效");
         }
 
         const usage = (1 - idle / total) * 100;
@@ -90,8 +90,8 @@ export const getCpuUsage = defineTool({
 
 export const getLoadAverage = defineTool({
     name: "get_load_average",
-    label: "System Load",
-    description: "Get Linux 1, 5 and 15 minute load averages.",
+    label: "系统平均负载",
+    description: "获取 Linux 系统过去 1 分钟、5 分钟和 15 分钟的平均负载，用于分析系统负载水平及变化趋势",
     parameters: Type.Object({}),
 
     execute: async () => {
