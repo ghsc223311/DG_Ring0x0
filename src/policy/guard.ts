@@ -8,7 +8,32 @@ const permissions: Record<string, string[]> = {
     cpu: [
         "get_cpu_info",
         "get_cpu_usage",
-        "get_load_average"
+        "get_load_average",
+        // Cgroup 查詢
+        "detect_cgroup",
+        "list_cgroups",
+        "get_process_info",
+        "get_process_cgroup",
+        "list_cgroup_processes",
+
+        // 控制組與進程管理
+        "create_cgroup",
+        "attach_process",
+        "detach_process",
+        "remove_cgroup",
+
+        // CPU 配置與監控
+        "get_cpu_period",
+        "get_cpu_quota",
+        "set_cpu_quota",
+        "get_cpu_shares",
+        "set_cpu_shares",
+        "get_cgroup_cpu_usage",
+        "get_cgroup_cpu_stats",
+
+        // 快照與恢復
+        "snapshot_cgroup_policy",
+        "restore_cgroup_policy"
     ],
 
     memory: [

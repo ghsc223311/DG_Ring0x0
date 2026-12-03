@@ -5,13 +5,63 @@ import {
 } from "./cpu.js";
 
 import {
+    detectCgroup,
+    listCgroups,
+    getProcessInfo,
+    getProcessCgroup,
+    createCgroup,
+    listCgroupProcesses,
+    attachProcess,
+    detachProcess,
+    removeCgroup,
+    getCpuPeriod,
+    getCpuQuota,
+    setCpuQuota,
+    getCpuShares,
+    setCpuShares,
+    getCgroupCpuUsage,
+    getCgroupCpuStats,
+    snapshotCgroupPolicy,
+    restoreCgroupPolicy
+} from "./cgroup.js"
+
+import {
     getMemoryInfo
 } from "./memory.js";
 
 export const cpuTools = [
+    // 系統 CPU 資訊
     getCpuInfo,
     getCpuUsage,
-    getLoadAverage
+    getLoadAverage,
+
+    // Cgroup 環境與進程查詢
+    detectCgroup,
+    listCgroups,
+    getProcessInfo,
+    getProcessCgroup,
+    listCgroupProcesses,
+
+    // 控制組與進程管理
+    createCgroup,
+    attachProcess,
+    detachProcess,
+    removeCgroup,
+
+    // CPU 配額與權重
+    getCpuPeriod,
+    getCpuQuota,
+    setCpuQuota,
+    getCpuShares,
+    setCpuShares,
+
+    // CPU 使用率與限流統計
+    getCgroupCpuUsage,
+    getCgroupCpuStats,
+
+    // 策略快照與恢復
+    snapshotCgroupPolicy,
+    restoreCgroupPolicy
 ];
 
 export const memoryTools = [
