@@ -5,10 +5,11 @@
   "main": "index.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
-    "start": "node --env-file=.env --import tsx src/cli.ts",
-    "dev": "tsx watch src/cli.ts",
+    "start": "node --env-file-if-exists=.env --import tsx --import ./scripts/start-agent.ts src/cli.ts",
+    "dev": "node --watch --env-file-if-exists=.env --import tsx --import ./scripts/start-agent.ts src/cli.ts",
     "typecheck": "tsc --noEmit",
-    "pi": "node --env-file=.env node_modules/.bin/pi"
+    "pi": "node --env-file=.env node_modules/.bin/pi",
+    "cgroup:policy": "node --import tsx scripts/cgroup-policy.ts"
   },
   "repository": {
     "type": "git",

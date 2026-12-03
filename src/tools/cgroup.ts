@@ -4,18 +4,24 @@
  * 沿用專案 defineTool + TypeBox + policyCheck("cpu", toolName) 的格式。
  * 接入 Agent 前，將下面的 tool names 加入 guard.ts 的 cpu 白名單。
  *
- * 部署配置（由管理員設定，不接受 LLM 傳入任意主機路徑）：
- * DG_CGROUP_ROOT=/sys/fs/cgroup/cpu,cpuacct/dg-ring0x0
- *   必須是已存在、明確交由 Agent 管理的子樹，不能是 Controller 根目錄。
- * DG_CGROUP_STATE_DIR=/var/lib/dg-ring0x0/cgroup
- *   可省略；預設 ~/.local/state/dg-ring0x0/cgroup，目錄 0700、快照 0600。
- * DG_CGROUP_ALLOWED_PIDS=12345,12346
- *   可省略；省略時只允許管理子樹內的進程互相遷移。接管組外 Workload
- *   必須配置其當前 PID，並從 get_process_info 取得 expectedStartTicks。
+ * 預設採用 PID blocklist：不需 DG_CGROUP_ALLOWED_PIDS，該舊設定不再生效。
+ * 可選 config/policy.json：{"blockedPids": [12345, 12346]}。
+ * 每次操作重新讀取；PID 1、Agent 自身、祖先進程及 kernel thread 固定保護。
+ * 工具不提供修改阻擋清單的入口；expectedStartTicks 身份核對仍然保留。
+ * scripts/protect-agent.ts 可在啟動時把 Agent 身份登記到 run/cgroup-agents.json，
+ * 同專案的其他工具進程也會保護仍存活的已註冊 Agent 及其祖先。
+ *
+ * 自動發現 v1 CPU 掛載，管理根預設為 <CPU mount>/dg-ring0x0。
+ * scripts/start-agent.ts 啟動時建立並登記管理根；舊入口仍可由 create_cgroup 初始化。
+ * detect/list 等查詢不建立目錄。
+ * root、stateDir 可在上述 JSON 設定為絕對路徑；也兼容可選的
+ * DG_CGROUP_ROOT / DG_CGROUP_STATE_DIR。未設定 stateDir 時使用
+ * ~/.local/state/dg-ring0x0/cgroup，目錄 0700、快照 0600。
  *
  * 一個管理子樹只交由一個 Agent 進程管理。mutex 防止本進程交錯寫入，
  * 不代替 systemd delegation，也不能完全消除其他 root 管理者或 PID 的競態。
- * 本版不修改 Period/Burst，不殺進程，不掛載控制器，不接管其他子樹。
+ * 本版不修改 Period/Burst，不殺進程，不掛載控制器；只配置自己的管理子樹。
+ * blocklist 限制新接管和組配置；已記錄的進程歸屬恢復仍可執行。
  */
 
 import fs from "node:fs/promises";
@@ -29,6 +35,7 @@ import { Check } from "typebox/value";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 
 import { policyCheck } from "../policy/guard.js";
+import { readCgroupConfiguration, readAgentProtection } from "../policy/cgroup-policy.js";
 
 // -----------------------------------------------------------------------------
 // 共用型別、參數及 Tool 結果
@@ -39,6 +46,7 @@ const GROUP_PATTERN = "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$";
 const UUID_PATTERN = "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
 const Group = Type.String({ pattern: GROUP_PATTERN, description: "管理子樹內的單層組名，例如 compile；不要傳入路徑" });
 const Pid = Type.Integer({ minimum: 2, maximum: 2147483647 });
+const ReadPid = Type.Integer({ minimum: 1, maximum: 2147483647 });
 const StartTicks = Type.String({ pattern: "^\\d+$", description: "先查詢 get_process_info，再原樣傳入返回的 startTicks；不要自行猜測" });
 const SnapshotId = Type.String({ pattern: UUID_PATTERN });
 const GroupParams = Type.Object({ group: Group }, { additionalProperties: false });
@@ -98,7 +106,7 @@ function groupName(value: string): string {
 }
 
 function validPid(pid: number) {
-    if (!Number.isSafeInteger(pid) || pid < 2 || pid > 2147483647) fail("INVALID_PID", "PID 必須是大於 1 的有效整數");
+    if (!Number.isSafeInteger(pid) || pid < 1 || pid > 2147483647) fail("INVALID_PID", "PID 必須是有效的正整數");
 }
 
 function inside(parent: string, child: string): boolean {
@@ -113,6 +121,8 @@ function inside(parent: string, child: string): boolean {
 interface Mount { target: string; root: string; type: string; controllers: string[]; readOnly: boolean }
 interface Directory { path: string; dev: string; ino: string }
 interface Context { mount: Mount; root: Directory; bootId: string; pidNamespace: string; mountNamespace: string; stateDir: string }
+
+const configuration = readCgroupConfiguration;
 
 function unescapeMount(value: string): string {
     return value.replace(/\\(040|011|012|134)/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8)));
@@ -148,23 +158,44 @@ async function sameDirectory(expected: Directory): Promise<void> {
     if (actual.dev !== expected.dev || actual.ino !== expected.ino) fail("CGROUP_REPLACED", `控制組已被替換：${expected.path}`);
 }
 
-async function context(): Promise<Context> {
-    const configured = process.env.DG_CGROUP_ROOT;
-    if (!configured || !path.isAbsolute(configured)) fail("CONFIG_REQUIRED", "請先設定 DG_CGROUP_ROOT 為已授權的 cgroup v1 CPU 管理子樹絕對路徑");
-    const root = await directory(path.resolve(configured));
-    const candidates = (await mounts()).filter(m => m.type === "cgroup" && m.controllers.includes("cpu") && inside(m.target, root.path));
-    candidates.sort((a, b) => b.target.length - a.target.length);
+async function rootPlan(detected?: Mount[]) {
+    const config = await configuration();
+    const configured = config.root ?? process.env.DG_CGROUP_ROOT;
+    if (configured !== undefined && !path.isAbsolute(configured)) fail("INVALID_CONFIG", "管理根目錄必須是絕對路徑");
+    const candidates = (detected ?? await mounts()).filter(m => m.type === "cgroup" && m.controllers.includes("cpu") && (!configured || inside(m.target, path.resolve(configured))));
+    candidates.sort((a, b) => configured ? b.target.length - a.target.length :
+        Number(a.root !== "/") - Number(b.root !== "/") || Number(a.readOnly) - Number(b.readOnly) ||
+        Number(b.controllers.includes("cpuacct")) - Number(a.controllers.includes("cpuacct")) || a.target.localeCompare(b.target));
     const mount = candidates[0];
-    if (!mount) fail("CPU_V1_UNAVAILABLE", "指定目錄不在已掛載的 cgroup v1 CPU Controller 中");
+    if (!mount) fail("CPU_V1_UNAVAILABLE", "沒有可用的 cgroup v1 CPU 掛載，或指定根目錄不屬於該層級");
     if (mount.root !== "/") fail("UNSUPPORTED_MOUNT_ROOT", "本版不寫入 mount root 非 / 的子樹掛載；避免 namespace 路徑映射錯誤");
-    if (root.path === mount.target) fail("ROOT_FORBIDDEN", "DG_CGROUP_ROOT 必須是管理子樹，不能設為 CPU Controller 的根目錄");
     if (mount.readOnly) fail("READ_ONLY_MOUNT", "CPU Controller 掛載為唯讀");
+    const rootPath = path.resolve(configured ?? path.join(mount.target, "dg-ring0x0"));
+    if (rootPath === mount.target) fail("ROOT_FORBIDDEN", "管理子樹不能設為 CPU Controller 的根目錄");
+    await directory(mount.target);
+    return { mount, rootPath, config,
+        stateDir: path.resolve(config.stateDir ?? process.env.DG_CGROUP_STATE_DIR ?? path.join(homedir(), ".local/state/dg-ring0x0/cgroup")) };
+}
+
+async function context(initializeRoot = false): Promise<Context> {
+    const plan = await rootPlan();
+    let root: Directory;
+    try { root = await directory(plan.rootPath); }
+    catch (error) {
+        if (errno(error) !== "ENOENT") throw error;
+        if (!initializeRoot) fail("ROOT_NOT_INITIALIZED", "管理根尚未建立；create_cgroup 會自動初始化", { root: plan.rootPath });
+        // 只建立一層管理根；先驗證父目錄確實是 CPU cgroupfs，不使用 recursive mkdir。
+        const parent = await directory(path.dirname(plan.rootPath));
+        await sameDirectory(parent);
+        try { await fs.mkdir(plan.rootPath); }
+        catch (mkdirError) { if (errno(mkdirError) !== "EEXIST") throw mkdirError; }
+        root = await directory(plan.rootPath);
+    }
     const [bootId, pidNamespace, mountNamespace] = await Promise.all([
         fs.readFile("/proc/sys/kernel/random/boot_id", "utf8"),
         fs.readlink("/proc/self/ns/pid"), fs.readlink("/proc/self/ns/mnt")
     ]);
-    return { mount, root, bootId: bootId.trim(), pidNamespace, mountNamespace,
-        stateDir: path.resolve(process.env.DG_CGROUP_STATE_DIR || path.join(homedir(), ".local/state/dg-ring0x0/cgroup")) };
+    return { mount: plan.mount, root, bootId: bootId.trim(), pidNamespace, mountNamespace, stateDir: plan.stateDir };
 }
 
 async function groupDirectory(ctx: Context, name: string): Promise<Directory> {
@@ -195,6 +226,7 @@ async function readControl(dir: Directory, file: string): Promise<string> {
 
 async function writeControl(dir: Directory, file: string, value: number, markAttempt?: () => void): Promise<void> {
     if (!["cgroup.procs", "cpu.cfs_quota_us", "cpu.shares"].includes(file)) fail("INVALID_FILE", "不支援修改此控制文件");
+    if (file !== "cgroup.procs") await assertGroupControllable(dir);
     await sameDirectory(dir);
     // 刻意沒有 O_CREAT / O_TRUNC：路徑錯誤或文件不存在時必須失敗。
     const handle = await fs.open(path.join(dir.path, file), constants.O_WRONLY | constants.O_NOFOLLOW);
@@ -262,11 +294,14 @@ async function processInfo(pid: number) {
     ]);
     const closing = raw.lastIndexOf(")"), opening = raw.indexOf("(");
     const fields = raw.slice(closing + 1).trim().split(/\s+/);
-    if (opening < 0 || closing < opening || fields.length < 39 || !/^\d+$/.test(fields[19])) fail("INVALID_DATA", "無法解析進程 stat");
+    if (opening < 0 || closing < opening || fields.length < 39 || !/^\d+$/.test(fields[19]) || !/^\d+$/.test(fields[6])) fail("INVALID_DATA", "無法解析進程 stat");
     const uid = status.match(/^Uid:\s+(\d+)/m);
-    if (!uid) fail("INVALID_DATA", "進程 UID 不可用");
+    const tgid = status.match(/^Tgid:\s+(\d+)/m);
+    if (!uid || !tgid) fail("INVALID_DATA", "進程 UID / TGID 不可用");
     const identity: ProcessIdentity = { pid, startTicks: fields[19], pidNamespace, uid: Number(uid[1]), command: raw.slice(opening + 1, closing) };
-    return { ...identity, state: fields[0], parentPid: integer(fields[1], "PPID"), schedulingPolicy: integer(fields[38], "Scheduling policy") };
+    return { ...identity, tgid: Number(tgid[1]), state: fields[0], parentPid: integer(fields[1], "PPID"),
+        isKernelThread: /^Kthread:\s+1\s*$/m.test(status) || (BigInt(fields[6]) & 0x00200000n) !== 0n,
+        schedulingPolicy: integer(fields[38], "Scheduling policy") };
 }
 
 async function assertProcess(expected: ProcessIdentity): Promise<void> {
@@ -291,27 +326,72 @@ async function uniformMembership(pid: number): Promise<string> {
     return original;
 }
 
-async function transferable(ctx: Context, pid: number) {
-    const identity = await processInfo(pid);
-    if (pid === process.pid) fail("SELF_FORBIDDEN", "不能移動 Agent 自身");
-    if (identity.pidNamespace !== ctx.pidNamespace) fail("NAMESPACE_MISMATCH", "本版只遷移與 Agent 位於同一 PID namespace 的進程");
-    if (![0, 3, 5].includes(identity.schedulingPolicy)) fail("UNSUPPORTED_SCHEDULER", "本版只管理普通公平調度任務，不能遷移 RT / Deadline / sched_ext 任務");
-    if (["Z", "X", "x"].includes(identity.state)) fail("TARGET_EXITED", "目標進程已退出");
-    return identity;
+type ProcessInfo = Awaited<ReturnType<typeof processInfo>>;
+
+async function controlRules() {
+    const config = await configuration();
+    const registered = await readAgentProtection();
+    const protectedPids = new Set([1, process.pid]);
+    let current = process.pid;
+    for (let depth = 0; depth < 128; depth++) {
+        let info: ProcessInfo;
+        try { info = await processInfo(current); }
+        catch (error) { if (["ENOENT", "ESRCH"].includes(errno(error))) break; throw error; }
+        if (info.parentPid <= 1) break;
+        if (protectedPids.has(info.parentPid)) fail("INVALID_PROCESS_TREE", "Agent 祖先鏈出現循環，停止操作");
+        protectedPids.add(info.parentPid);
+        current = info.parentPid;
+        if (depth === 127) fail("INVALID_PROCESS_TREE", "Agent 祖先鏈過深，停止操作");
+    }
+    return { blockedPids: new Set(config.blockedPids), protectedPids, registeredIdentities: registered.protectedIdentities,
+        pidNamespace: await fs.readlink("/proc/self/ns/pid"), configPath: config.configPath };
 }
 
-const authorizedIdentities = new Map<string, ProcessIdentity>();
+function blockedReason(info: ProcessInfo, rules: Awaited<ReturnType<typeof controlRules>>) {
+    if (info.pid !== info.tgid) return { code: "NOT_PROCESS_LEADER", message: "請使用整個進程的 TGID，不能傳入單個線程的 TID" };
+    if (info.pid === 1) return { code: "INIT_FORBIDDEN", message: "PID 1 固定保護" };
+    if (info.pid === process.pid) return { code: "SELF_FORBIDDEN", message: "Agent 自身固定保護" };
+    if (rules.protectedPids.has(info.pid)) return { code: "ANCESTOR_FORBIDDEN", message: "Agent 的祖先進程固定保護" };
+    if (rules.registeredIdentities.some(identity => identity.pid === info.pid && identity.startTicks === info.startTicks &&
+        identity.pidNamespace === info.pidNamespace && identity.uid === info.uid)) {
+        return { code: "AGENT_REGISTERED_PROTECTED", message: "該進程是仍存活的已註冊 Agent，或其已核對身份的祖先" };
+    }
+    if (info.isKernelThread) return { code: "KERNEL_THREAD_FORBIDDEN", message: "內核線程固定保護" };
+    if (rules.blockedPids.has(info.pid)) return { code: "PID_BLOCKED", message: "PID 位於 policy.json 的 blockedPids 中" };
+    if (info.pidNamespace !== rules.pidNamespace) return { code: "NAMESPACE_MISMATCH", message: "本版只遷移與 Agent 位於同一 PID namespace 的進程" };
+    if (![0, 3, 5].includes(info.schedulingPolicy)) return { code: "UNSUPPORTED_SCHEDULER", message: "本版只管理普通公平調度任務，不能遷移 RT / Deadline / sched_ext 任務" };
+    if (["Z", "X", "x"].includes(info.state)) return { code: "TARGET_EXITED", message: "目標進程已退出" };
+    return null;
+}
 
-function authorizeSource(ctx: Context, identity: ProcessIdentity, membership: string): void {
-    if (inside(ctx.root.path, hierarchyDirectory(ctx, membership))) return;
-    const configured = process.env.DG_CGROUP_ALLOWED_PIDS?.trim() ?? "";
-    const entries = configured ? configured.split(",").map(item => item.trim()) : [];
-    if (entries.some(item => !/^\d+$/.test(item) || !Number.isSafeInteger(Number(item)) || Number(item) < 2 || Number(item) > 2147483647)) fail("INVALID_PID_ALLOWLIST", "DG_CGROUP_ALLOWED_PIDS 必須是以逗號分隔的有效 PID");
-    if (!entries.some(item => Number(item) === identity.pid)) fail("SOURCE_NOT_AUTHORIZED", "組外進程未獲接管授權；請由部署者設定 DG_CGROUP_ALLOWED_PIDS", { pid: identity.pid, originalCgroup: membership });
-    const key = `${ctx.bootId}:${ctx.pidNamespace}:${ctx.root.path}:${identity.pid}`;
-    const previous = authorizedIdentities.get(key);
-    if (previous && (previous.startTicks !== identity.startTicks || previous.uid !== identity.uid)) fail("PROCESS_CHANGED", "已授權 PID 的身份已改變；需重新確認 Workload 並更新部署配置後重啟 Agent");
-    authorizedIdentities.set(key, identity);
+async function transferable(ctx: Context, pid: number) {
+    const info = await processInfo(pid), rules = await controlRules();
+    if (rules.pidNamespace !== ctx.pidNamespace) fail("NAMESPACE_MISMATCH", "Agent namespace 在操作期間改變");
+    const blocked = blockedReason(info, rules);
+    if (blocked) fail(blocked.code, blocked.message, { pid, tgid: info.tgid });
+    return info;
+}
+
+async function assertGroupControllable(dir: Directory): Promise<void> {
+    const rules = await controlRules();
+    const pending = [dir];
+    let visited = 0;
+    while (pending.length) {
+        const current = pending.pop()!;
+        if (++visited > 4096) fail("SUBTREE_TOO_LARGE", "子樹過大，無法完整核對受影響進程");
+        const present = await members(current);
+        for (const pid of present.pids) {
+            let info: ProcessInfo;
+            try { info = await processInfo(pid); }
+            catch (error) { if (["ENOENT", "ESRCH"].includes(errno(error))) continue; throw error; }
+            const blocked = blockedReason(info, rules);
+            if (blocked) fail("BLOCKED_GROUP_MEMBER", "目標組或其子組含不可管控進程，未寫入配置", {
+                pid, cgroup: current.path, blockedReason: blocked.code, reason: blocked.message,
+                recovery: "若該 PID 的移入由本次快照記錄，可先使用 detach_process 恢復其原歸屬，再重試 restore_cgroup_policy"
+            });
+        }
+        for (const child of present.children) pending.push(await directory(path.join(current.path, child)));
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -433,7 +513,7 @@ async function recordAction<T>(ctx: Context, snapshot: Snapshot, action: Action,
             }
         }
         throw new CgroupError(errno(error), error instanceof Error ? error.message : String(error),
-            { snapshotId: snapshot.id, operationState: attempted ? "pending" : "not_applied",
+            { ...(error instanceof CgroupError ? error.extra : {}), snapshotId: snapshot.id, operationState: attempted ? "pending" : "not_applied",
                 recovery: attempted ? "使用 restore_cgroup_policy 核對實際狀態並恢復；不要盲目重試寫入" : "本次操作未寫入內核，請先處理錯誤原因" });
     }
 }
@@ -504,42 +584,90 @@ async function revertAction(ctx: Context, snapshot: Snapshot, action: Action): P
 
 export const detectCgroup = defineTool({
     name: "detect_cgroup", label: "Cgroup 環境檢測",
-    description: "檢測實際 cgroup v1/v2 掛載、CPU/cpuacct 控制器及管理子樹配置；只讀，不建立目錄或掛載控制器",
+    description: "檢測實際 cgroup 掛載、管理子樹及 PID blocklist；根目錄不存在時由 create_cgroup 自動建立，本工具只讀",
     parameters: Type.Object({}),
     execute: async (_id, _params, signal) => invoke("detect_cgroup", async () => {
         const detected = await mounts();
         const hasV1 = detected.some(m => m.type === "cgroup"), hasV2 = detected.some(m => m.type === "cgroup2");
         let management: object;
         try {
-            const ctx = await context();
+            const plan = await rootPlan(detected);
+            let root: Directory | null = null;
+            try { root = await directory(plan.rootPath); }
+            catch (error) { if (errno(error) !== "ENOENT") throw error; }
+            const accessDirectory = root ?? await directory(path.dirname(plan.rootPath));
             let writable = true;
-            try { await fs.access(ctx.root.path, constants.W_OK | constants.X_OK); } catch { writable = false; }
-            management = { available: true, configuredRoot: ctx.root.path, writable, cpuacctCombined: ctx.mount.controllers.includes("cpuacct"), stateDir: ctx.stateDir,
-                note: "access 檢查不保證後續內核寫入成功；部署者仍須確認子樹所有權" };
+            try { await fs.access(accessDirectory.path, constants.W_OK | constants.X_OK); } catch { writable = false; }
+            management = { available: true, configuredRoot: plan.rootPath, initialized: root !== null, rootExists: root !== null,
+                autoInitialize: true, writable, cpuacctCombined: plan.mount.controllers.includes("cpuacct"), stateDir: plan.stateDir,
+                accessMode: "blocklist", blockedPids: plan.config.blockedPids, configPath: plan.config.configPath,
+                configExists: plan.config.configExists, legacyAllowlistIgnored: process.env.DG_CGROUP_ALLOWED_PIDS !== undefined,
+                builtInProtection: ["PID 1", "Agent 自身", "Agent 祖先進程", "kernel threads"],
+                note: root ? "寫入是否允許仍以操作時的權限與內核檢查為準" : "管理根尚未建立；直接調用 create_cgroup 即可自動初始化" };
         } catch (error) { management = { available: false, code: errno(error), reason: error instanceof Error ? error.message : String(error) }; }
         return { hostname: hostname(), mode: hasV1 && hasV2 ? "hybrid" : hasV1 ? "v1" : hasV2 ? "v2" : "none", mounts: detected, management };
     }, false, signal)
 });
 
 export const listCgroups = defineTool({
-    name: "list_cgroups", label: "列出管理控制組", description: "列出 DG_CGROUP_ROOT 下的直接子組，不遞迴接管其他控制組",
+    name: "list_cgroups", label: "列出管理控制組", description: "列出管理根下的直接子組；尚未初始化時返回空清單，本工具不建立目錄",
     parameters: Type.Object({}),
     execute: async (_id, _params, signal) => invoke("list_cgroups", async () => {
-        const ctx = await context();
-        const entries = await fs.readdir(ctx.root.path, { withFileTypes: true });
-        return { root: ctx.root.path, groups: entries.filter(item => item.isDirectory()).map(item => ({ group: item.name, path: path.join(ctx.root.path, item.name), supportedName: new RegExp(GROUP_PATTERN).test(item.name) })) };
+        const plan = await rootPlan();
+        let root: Directory;
+        try { root = await directory(plan.rootPath); }
+        catch (error) { if (errno(error) === "ENOENT") return { root: plan.rootPath, initialized: false, groups: [] }; throw error; }
+        const entries = await fs.readdir(root.path, { withFileTypes: true });
+        return { root: root.path, initialized: true, groups: entries.filter(item => item.isDirectory()).map(item => ({ group: item.name, path: path.join(root.path, item.name), supportedName: new RegExp(GROUP_PATTERN).test(item.name) })) };
+    }, false, signal)
+});
+
+export const listProcesses = defineTool({
+    name: "list_processes", label: "查找可管控進程",
+    description: "列出可見進程及 blocklist 判斷；可用 command 精確匹配名稱，例如 yes。policyAllowed 表示當前策略允許，操作時仍重新檢查身份與權限",
+    parameters: Type.Object({ command: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+        limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })) }, { additionalProperties: false }),
+    execute: async (_id, params, signal) => invoke("list_processes", async () => {
+        const limit = params.limit ?? 50;
+        if (!Number.isInteger(limit) || limit < 1 || limit > 200) fail("INVALID_LIMIT", "limit 必須在 1–200 之間");
+        const rules = await controlRules();
+        const pids = (await fs.readdir("/proc")).filter(item => /^\d+$/.test(item)).map(Number).sort((a, b) => a - b);
+        const processes: object[] = [];
+        let skipped = 0, scanned = 0, truncated = false;
+        for (const pid of pids) {
+            signal?.throwIfAborted();
+            scanned++;
+            try {
+                const info = await processInfo(pid);
+                if (params.command !== undefined && info.command !== params.command) continue;
+                const blocked = blockedReason(info, rules);
+                let cpuCgroup: string | null = null;
+                try { cpuCgroup = await cpuMembership(pid); }
+                catch (error) { if (errno(error) !== "CPU_V1_UNAVAILABLE") throw error; }
+                if (processes.length === limit) { truncated = true; break; }
+                processes.push({ ...info, cpuCgroup, policyAllowed: blocked === null && cpuCgroup !== null,
+                    blockedReason: blocked?.code ?? (cpuCgroup === null ? "CPU_V1_UNAVAILABLE" : null), reason: blocked?.message ?? null });
+            } catch (error) {
+                if (["ENOENT", "ESRCH", "EACCES", "EPERM"].includes(errno(error))) { skipped++; continue; }
+                throw error;
+            }
+        }
+        return { accessMode: "blocklist", command: params.command ?? null, processes, scanned, skipped, truncated,
+            configuredBlockedPids: [...rules.blockedPids],
+            protectedPids: [...new Set([...rules.protectedPids, ...rules.registeredIdentities.map(identity => identity.pid)])].sort((a, b) => a - b),
+            registeredProtectedPids: [...new Set(rules.registeredIdentities.map(identity => identity.pid))].sort((a, b) => a - b) };
     }, false, signal)
 });
 
 export const getProcessInfo = defineTool({
     name: "get_process_info", label: "查詢進程身份", description: "讀取 PID、名稱、UID、starttime、調度類別與 namespace；名稱相同不代表是同一進程",
-    parameters: Type.Object({ pid: Pid }),
+    parameters: Type.Object({ pid: ReadPid }),
     execute: async (_id, params, signal) => invoke("get_process_info", async () => ({ ...(await processInfo(params.pid)), bootId: (await fs.readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim() }), false, signal)
 });
 
 export const getProcessCgroup = defineTool({
     name: "get_process_cgroup", label: "查詢進程 Cgroup 歸屬", description: "查詢指定進程各層級歸屬，以及各線程是否位於相同的 v1 CPU 組",
-    parameters: Type.Object({ pid: Pid }),
+    parameters: Type.Object({ pid: ReadPid }),
     execute: async (_id, params, signal) => invoke("get_process_cgroup", async () => {
         const identity = await processInfo(params.pid);
         const memberships = parseMembership(await fs.readFile(`/proc/${params.pid}/cgroup`, "utf8"));
@@ -555,10 +683,10 @@ export const getProcessCgroup = defineTool({
 });
 
 export const createCgroup = defineTool({
-    name: "create_cgroup", label: "建立 CPU 控制組", description: "在已配置管理子樹內建立一個 CPU v1 組；內核生成控制文件，返回可回滾的 snapshotId",
+    name: "create_cgroup", label: "建立 CPU 控制組", description: "自動發現 CPU v1 掛載並按需初始化管理根，再建立子組；內核生成控制文件，返回可回滾的 snapshotId",
     parameters: Type.Object(MutationParams, { additionalProperties: false }),
     execute: async (_id, params, signal) => invoke("create_cgroup", async () => {
-        const ctx = await context(), name = groupName(params.group);
+        const name = groupName(params.group), ctx = await context(true);
         try {
             const existing = await groupDirectory(ctx, name);
             await policy(existing);
@@ -595,13 +723,12 @@ export const listCgroupProcesses = defineTool({
 });
 
 export const attachProcess = defineTool({
-    name: "attach_process", label: "移入 CPU 控制組", description: "先用 get_process_info 取得 startTicks，再核對身份與來源授權並保存原歸屬，移動整個 thread group；不自動移動已存在的子進程",
+    name: "attach_process", label: "移入 CPU 控制組", description: "先查詢 startTicks，再核對 PID blocklist 與進程身份並保存原歸屬；不需 PID allowlist，只接受進程 leader PID",
     parameters: Type.Object({ ...MutationParams, pid: Pid, expectedStartTicks: StartTicks }, { additionalProperties: false }),
     execute: async (_id, params, signal) => invoke("attach_process", async () => {
         const ctx = await context(), dir = await groupDirectory(ctx, params.group);
         const info = await transferable(ctx, params.pid), originMembership = await uniformMembership(params.pid);
         if (!/^\d+$/.test(params.expectedStartTicks ?? "") || info.startTicks !== params.expectedStartTicks) fail("PROCESS_CHANGED", "PID 身份與查詢時不一致；請重新確認目標，不能沿用舊 PID");
-        authorizeSource(ctx, info, originMembership);
         const targetMembership = hierarchyPath(ctx, dir.path);
         if (originMembership === targetMembership) {
             if (params.snapshotId) await journal(ctx, params.group, params.snapshotId);
@@ -612,6 +739,7 @@ export const attachProcess = defineTool({
         const identity: ProcessIdentity = { pid: info.pid, startTicks: info.startTicks, pidNamespace: info.pidNamespace, uid: info.uid, command: info.command };
         const action: Action = { kind: "move", state: "pending", directory: dir, identity, origin, originMembership, targetMembership };
         await recordAction(ctx, snapshot, action, async markAttempt => {
+            await transferable(ctx, params.pid);
             await assertProcess(identity);
             if (await uniformMembership(params.pid) !== originMembership) fail("MEMBERSHIP_CONFLICT", "進程歸屬在操作前已改變");
             await writeControl(dir, "cgroup.procs", params.pid, markAttempt);
@@ -687,6 +815,7 @@ async function changePolicy(name: string, field: "cpu.cfs_quota_us" | "cpu.share
         if (id) await journal(ctx, name, id);
         return { changed: false, path: dir.path, field, readBack: before };
     }
+    await assertGroupControllable(dir);
     const snapshot = await journal(ctx, name, id);
     const action: Action = { kind: "policy", state: "pending", directory: dir, field, before, after: requested, periodUs: beforePolicy.periodUs, burstUs: beforePolicy.burstUs };
     const readBack = await recordAction(ctx, snapshot, action, async markAttempt => {
@@ -820,7 +949,8 @@ export const restoreCgroupPolicy = defineTool({
                 await saveSnapshot(ctx, snapshot);
                 results.push({ index, kind: action.kind, ...result });
             } catch (error) {
-                throw new CgroupError(errno(error), error instanceof Error ? error.message : String(error), { snapshotId: snapshot.id, status: "partial_or_blocked", completed: results });
+                throw new CgroupError(errno(error), error instanceof Error ? error.message : String(error), {
+                    ...(error instanceof CgroupError ? error.extra : {}), snapshotId: snapshot.id, status: "partial_or_blocked", completed: results });
             }
         }
         snapshot.closed = true;
@@ -830,7 +960,7 @@ export const restoreCgroupPolicy = defineTool({
 });
 
 // registry.ts 可透過 ...cgroupTools 加入 CPU Agent；此檔不修改 Agent 或白名單。
-export const cgroupReadTools = [detectCgroup, listCgroups, getProcessInfo, getProcessCgroup, listCgroupProcesses,
+export const cgroupReadTools = [detectCgroup, listCgroups, listProcesses, getProcessInfo, getProcessCgroup, listCgroupProcesses,
     getCpuPeriod, getCpuQuota, getCpuShares, getCgroupCpuUsage, getCgroupCpuStats];
 export const cgroupWriteTools = [createCgroup, attachProcess, detachProcess, setCpuQuota, setCpuShares,
     snapshotCgroupPolicy, restoreCgroupPolicy, removeCgroup];

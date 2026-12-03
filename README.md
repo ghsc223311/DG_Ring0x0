@@ -33,6 +33,8 @@ DG_Ring0x0 > 分析当前系统资源使用情况
 ```
 工具列表:
 - [scx](https://github.com/sched-ext/scx)
+- cgroup v1/v2
+
 
 env : 
 本項目使用了 `openEuler 24.03 LTS SP3 x86_64` 環境進行開發

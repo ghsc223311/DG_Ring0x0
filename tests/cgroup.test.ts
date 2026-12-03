@@ -12,6 +12,7 @@ const project = fileURLToPath(new URL("..", import.meta.url));
 const fixture = path.join(project, "tests", ".fixture");
 const denyFixture = path.join(project, "tests", ".fixture-deny");
 const source = path.join(project, "src", "tools", "cgroup.ts");
+const sharedPolicy = path.join(project, "src", "policy", "cgroup-policy.ts");
 let tools: any;
 let deniedTools: any;
 
@@ -19,6 +20,7 @@ before(async () => {
     await fs.mkdir(path.join(fixture, "src", "tools"), { recursive: true });
     await fs.mkdir(path.join(fixture, "src", "policy"), { recursive: true });
     await fs.copyFile(source, path.join(fixture, "src", "tools", "cgroup.ts"));
+    await fs.copyFile(sharedPolicy, path.join(fixture, "src", "policy", "cgroup-policy.ts"));
     await fs.writeFile(
         path.join(fixture, "src", "policy", "guard.ts"),
         'export function policyCheck(_agent: string, _tool: string): void {}\n'
@@ -26,6 +28,7 @@ before(async () => {
     await fs.mkdir(path.join(denyFixture, "src", "tools"), { recursive: true });
     await fs.mkdir(path.join(denyFixture, "src", "policy"), { recursive: true });
     await fs.copyFile(source, path.join(denyFixture, "src", "tools", "cgroup.ts"));
+    await fs.copyFile(sharedPolicy, path.join(denyFixture, "src", "policy", "cgroup-policy.ts"));
     await fs.writeFile(
         path.join(denyFixture, "src", "policy", "guard.ts"),
         'export function policyCheck(agent: string, tool: string): never { throw Object.assign(new Error("Fixture policy denied: " + agent + " -> " + tool), { code: "FIXTURE_POLICY_DENIED" }); }\n'
@@ -66,6 +69,8 @@ type ProcessFixture = {
     group: string;
     tids: number[];
     policy: number;
+    parentPid: number;
+    flags: number;
 };
 
 class FakeHost {
@@ -74,8 +79,14 @@ class FakeHost {
     root = "";
     state = "";
     processes = new Map<number, ProcessFixture>();
+    groups = new Set<string>();
+    blockedPids: number[] | undefined;
+    policyText: string | undefined;
+    runtimeRegistry: object | undefined;
+    configReads = 0;
     controlWrites: Array<{ file: string; flags: number | string; value: string }> = [];
     rmdirCalls: string[] = [];
+    mkdirCalls: string[] = [];
     failNextWrite: NodeJS.ErrnoException | undefined;
     readonly bootId = "9343101f-9fdc-4fa0-9b04-2c8d6780c9c4";
 
@@ -96,7 +107,7 @@ class FakeHost {
         const oldAllowedPids = process.env.DG_CGROUP_ALLOWED_PIDS;
         process.env.DG_CGROUP_ROOT = this.root;
         process.env.DG_CGROUP_STATE_DIR = this.state;
-        process.env.DG_CGROUP_ALLOWED_PIDS = "46001";
+        delete process.env.DG_CGROUP_ALLOWED_PIDS;
         t.after(async () => {
             t.mock.restoreAll();
             if (oldRoot === undefined) delete process.env.DG_CGROUP_ROOT;
@@ -109,11 +120,25 @@ class FakeHost {
         });
 
         this.processes.set(process.pid, {
-            pid: process.pid, name: "node test", start: "10", group: "/", tids: [process.pid], policy: 0
+            pid: process.pid, name: "node test", start: "10", group: "/", tids: [process.pid], policy: 0,
+            parentPid: 1, flags: 0
         });
+        this.processes.set(1, { pid: 1, name: "systemd", start: "1", group: "/", tids: [1], policy: 0, parentPid: 0, flags: 0 });
+        await this.refreshMembership();
 
         t.mock.method(fs, "readFile", async (file: any, options?: any) => {
             const p = String(file);
+            if (p === path.resolve(process.cwd(), "config", "policy.json")) {
+                this.configReads++;
+                if (this.policyText === undefined && this.blockedPids === undefined) throw enoent(p);
+                const value = this.policyText ?? JSON.stringify({ blockedPids: this.blockedPids });
+                return typeof options === "string" || options?.encoding ? value : Buffer.from(value);
+            }
+            if (p === path.resolve(process.cwd(), "run", "cgroup-agents.json")) {
+                if (this.runtimeRegistry === undefined) throw enoent(p);
+                const value = JSON.stringify(this.runtimeRegistry);
+                return typeof options === "string" || options?.encoding ? value : Buffer.from(value);
+            }
             if (p.startsWith("/proc/") || p === "/sys/kernel/sched_ext/state") {
                 const value = this.procFile(p);
                 return typeof options === "string" || options?.encoding ? value : Buffer.from(value);
@@ -140,6 +165,12 @@ class FakeHost {
 
         t.mock.method(fs, "readdir", async (file: any, options?: any) => {
             const p = String(file);
+            if (p === "/proc" || p === "/proc/") {
+                const names = [...this.processes.keys()].map(String).concat("self", "sys");
+                return options?.withFileTypes
+                    ? names.map(name => ({ name, isDirectory: () => true, isSymbolicLink: () => name === "self" }))
+                    : names;
+            }
             const match = /^\/proc\/(\d+)\/task$/.exec(p);
             if (match) {
                 const process = this.processes.get(Number(match[1]));
@@ -186,6 +217,20 @@ class FakeHost {
             return real.rmdir(file, options);
         });
 
+        t.mock.method(fs, "mkdir", async (file: any, options?: any) => {
+            const p = String(file);
+            this.mkdirCalls.push(p);
+            let existed = false;
+            try { await fs.lstat(file); existed = true; }
+            catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+            const result = await real.mkdir(file, options);
+            // cgroupfs generates interface files only when a new group is created.
+            if (!existed && p.startsWith(this.mount + path.sep)) {
+                await this.addGroup(path.relative(this.mount, p));
+            }
+            return result;
+        });
+
         return this;
     }
 
@@ -197,27 +242,32 @@ class FakeHost {
         if (file === "/proc/sys/kernel/random/boot_id") return this.bootId + "\n";
         if (file === "/sys/kernel/sched_ext/state") return "disabled\n";
         if (file === "/proc/self/cgroup" || file === "/proc/1/cgroup") return "9:cpu,cpuacct:/\n";
+        file = file.replace(/^\/proc\/self\//, `/proc/${globalThis.process.pid}/`);
         const match = /^\/proc\/(\d+)(?:\/task\/(\d+))?\/(stat|status|cgroup|comm)$/.exec(file);
         if (!match) throw enoent(file);
-        const process = this.processes.get(Number(match[1]));
+        const requestedPid = Number(match[2] ?? match[1]);
+        const process = this.processes.get(Number(match[1]))
+            ?? [...this.processes.values()].find(task => task.tids.includes(Number(match[1])));
         if (!process) throw enoent(file);
         if (match[3] === "cgroup") return `9:cpu,cpuacct:${process.group}\n`;
         if (match[3] === "comm") return process.name + "\n";
         if (match[3] === "status") {
             const uid = globalThis.process.getuid?.() ?? 0;
-            return `Name:\t${process.name}\nTgid:\t${process.pid}\nPid:\t${match[2] ?? process.pid}\nPPid:\t1\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\nThreads:\t${process.tids.length}\nCpus_allowed_list:\t0-3\n`;
+            return `Name:\t${process.name}\nTgid:\t${process.pid}\nPid:\t${requestedPid}\nPPid:\t${process.parentPid}\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\nThreads:\t${process.tids.length}\nCpus_allowed_list:\t0-3\n`;
         }
         const fields = Array(50).fill("0");
         fields[0] = "R";
-        fields[1] = "1";
+        fields[1] = String(process.parentPid);
+        fields[6] = String(process.flags);
         fields[19] = process.start;
         fields[38] = String(process.policy);
-        return `${match[2] ?? process.pid} (${process.name}) ${fields.join(" ")}\n`;
+        return `${requestedPid} (${process.name}) ${fields.join(" ")}\n`;
     }
 
     async addGroup(relative: string) {
         const dir = path.join(this.mount, relative);
         await real.mkdir(dir, { recursive: true });
+        this.groups.add(dir);
         const files: Record<string, string> = {
             "cgroup.procs": "",
             tasks: "",
@@ -233,14 +283,14 @@ class FakeHost {
     }
 
     async addProcess(pid: number, group = "/origin", name = "yes", start = "123456789") {
-        const process = { pid, group, name, start, tids: [pid], policy: 0 };
+        const process = { pid, group, name, start, tids: [pid], policy: 0, parentPid: 1, flags: 0 };
         this.processes.set(pid, process);
         await this.refreshMembership();
         return process;
     }
 
     async refreshMembership() {
-        for (const dir of [this.mount, path.join(this.mount, "origin"), this.root, path.join(this.root, "job1")]) {
+        for (const dir of this.groups) {
             const group = "/" + path.relative(this.mount, dir).split(path.sep).join("/");
             const members = [...this.processes.values()].filter(item => item.group === group);
             await real.writeFile(path.join(dir, "cgroup.procs"), members.map(item => item.pid).join("\n") + (members.length ? "\n" : ""));
@@ -400,12 +450,6 @@ test("a saved snapshot cannot be reused for a replacement directory with the sam
 test("rolling back creation does not delete a group changed by another active snapshot", async t => {
     const host = await new FakeHost().setup(t);
     const createdPath = path.join(host.root, "created");
-    t.mock.method(fs, "mkdir", async (file: any, options?: any) => {
-        const result = await real.mkdir(file, options);
-        // The real cgroup filesystem generates controls when mkdir creates a group.
-        if (String(file) === createdPath) await host.addGroup("dg-managed/created");
-        return result;
-    });
 
     const created = succeeded(await call("createCgroup", { group: "created" }));
     const changed = succeeded(await call("setCpuQuota", { group: "created", quotaUs: 30000 }));
@@ -457,19 +501,21 @@ test("detaching restores the recorded original group and does not assume the roo
     assert.equal((await real.readFile(path.join(host.mount, "origin", "cgroup.procs"), "utf8")).trim(), "46001");
 });
 
-test("moving a process from outside the managed subtree requires explicit PID authorization", async t => {
+test("the PID blocklist is reloaded and removing an entry permits a later attach", async t => {
     const host = await new FakeHost().setup(t);
     const process = await host.addProcess(46001, "/origin");
-    delete globalThis.process.env.DG_CGROUP_ALLOWED_PIDS;
+    host.blockedPids = [46001];
     rejected(await call("attachProcess", { group: "job1", pid: 46001, expectedStartTicks: process.start }));
     assert.equal(process.group, "/origin");
     assert.equal(host.controlWrites.length, 0);
-    globalThis.process.env.DG_CGROUP_ALLOWED_PIDS = "46001";
+    const reads = host.configReads;
+    host.blockedPids = [];
     succeeded(await call("attachProcess", { group: "job1", pid: 46001, expectedStartTicks: process.start }));
     assert.equal(process.group, "/dg-managed/job1");
+    assert.ok(host.configReads > reads);
 });
 
-test("attaching refuses a PID reused after inspection even when the numeric PID was authorized", async t => {
+test("attaching refuses a PID reused after inspection even when the PID is not blocked", async t => {
     const host = await new FakeHost().setup(t);
     const process = await host.addProcess(46001, "/origin");
     const inspected = succeeded(await call("getProcessInfo", { pid: 46001 }));
@@ -477,6 +523,195 @@ test("attaching refuses a PID reused after inspection even when the numeric PID 
     rejected(await call("attachProcess", { group: "job1", pid: 46001, expectedStartTicks: inspected.startTicks }));
     assert.equal(process.group, "/origin");
     assert.equal(host.controlWrites.length, 0);
+});
+
+test("an ordinary external process can be attached without a PID allowlist or policy file", async t => {
+    const host = await new FakeHost().setup(t);
+    const process = await host.addProcess(46001, "/origin");
+    assert.equal(globalThis.process.env.DG_CGROUP_ALLOWED_PIDS, undefined);
+    assert.equal(host.blockedPids, undefined);
+    succeeded(await call("attachProcess", { group: "job1", pid: 46001, expectedStartTicks: process.start }));
+    assert.equal(process.group, "/dg-managed/job1");
+    assert.ok(host.configReads > 0);
+});
+
+test("only create initializes the default management root; detect and list are read-only", async t => {
+    const host = await new FakeHost().setup(t);
+    delete process.env.DG_CGROUP_ROOT;
+    const defaultRoot = path.join(host.mount, "dg-ring0x0");
+    succeeded(await call("detectCgroup"));
+    await call("listCgroups");
+    assert.deepEqual(host.mkdirCalls, []);
+    await assert.rejects(fs.stat(defaultRoot), { code: "ENOENT" });
+
+    const created = succeeded(await call("createCgroup", { group: "job-default" }));
+    assert.equal(created.path, path.join(defaultRoot, "job-default"));
+    assert.equal((await fs.stat(defaultRoot)).isDirectory(), true);
+    assert.ok(host.mkdirCalls.includes(defaultRoot));
+    const callsAfterCreate = host.mkdirCalls.length;
+    succeeded(await call("detectCgroup"));
+    const listed = succeeded(await call("listCgroups"));
+    assert.ok(listed.groups.some((entry: any) => entry.group === "job-default"));
+    assert.equal(host.mkdirCalls.length, callsAfterCreate);
+
+    const task = await host.addProcess(46001, "/origin");
+    succeeded(await call("attachProcess", { group: "job-default", pid: task.pid, expectedStartTicks: task.start }));
+    assert.equal(task.group, "/dg-ring0x0/job-default");
+});
+
+test("PID 1, the agent, its ancestors, and kernel threads cannot be attached", async t => {
+    const host = await new FakeHost().setup(t);
+    const ancestor = await host.addProcess(46011, "/origin", "agent-shell");
+    const agent = host.processes.get(process.pid)!;
+    agent.parentPid = ancestor.pid;
+    const kernelThread = await host.addProcess(46012, "/origin", "kworker/test");
+    kernelThread.flags = 0x00200000; // PF_KTHREAD in /proc/PID/stat flags.
+
+    for (const task of [host.processes.get(1)!, agent, ancestor, kernelThread]) {
+        const before = task.group;
+        rejected(await call("attachProcess", { group: "job1", pid: task.pid, expectedStartTicks: task.start }));
+        assert.equal(task.group, before);
+    }
+    assert.equal(host.controlWrites.length, 0);
+});
+
+test("a blocked member prevents changing the group's CPU quota", async t => {
+    const host = await new FakeHost().setup(t);
+    await host.addProcess(46001, "/dg-managed/job1");
+    host.blockedPids = [46001];
+    rejected(await call("setCpuQuota", { group: "job1", quotaUs: 30000 }));
+    assert.equal(await host.value("cpu.cfs_quota_us"), "-1");
+    assert.equal(host.controlWrites.length, 0);
+});
+
+test("another live registered agent is protected by its runtime identity", async t => {
+    const host = await new FakeHost().setup(t);
+    const agent = await host.addProcess(46010, "/origin", "other-agent");
+    host.runtimeRegistry = {
+        version: 1,
+        registrations: [{
+            token: "e5f39c89-5fbf-4b6a-a66a-12b941e06f04",
+            bootId: host.bootId,
+            agent: { pid: agent.pid, startTicks: agent.start, pidNamespace: "pid:[4026531836]", uid: process.getuid?.() ?? 0 },
+            ancestors: [],
+            registeredAt: new Date().toISOString()
+        }]
+    };
+    const listed = succeeded(await call("listProcesses", { command: "other-agent" }));
+    assert.equal(listed.processes.length, 1);
+    assert.equal(listed.processes[0].policyAllowed, false);
+    assert.equal(listed.processes[0].blockedReason, "AGENT_REGISTERED_PROTECTED");
+    const failure = rejected(await call("attachProcess", { group: "job1", pid: agent.pid, expectedStartTicks: agent.start }));
+    assert.equal(failure.code, "AGENT_REGISTERED_PROTECTED");
+    assert.equal(agent.group, "/origin");
+    assert.equal(host.controlWrites.length, 0);
+
+    // A task already in the managed group must also be protected from indirect writes.
+    agent.group = "/dg-managed/job1";
+    await host.refreshMembership();
+    for (const [tool, params] of [
+        ["setCpuQuota", { group: "job1", quotaUs: 30000 }],
+        ["setCpuShares", { group: "job1", shares: 2048 }]
+    ] as const) {
+        const blocked = rejected(await call(tool, params));
+        assert.equal(blocked.code, "BLOCKED_GROUP_MEMBER");
+    }
+    assert.equal(await host.value("cpu.cfs_quota_us"), "-1");
+    assert.equal(await host.value("cpu.shares"), "1024");
+    assert.equal(host.controlWrites.length, 0);
+});
+
+test("a blocked process cannot bypass policy by attaching a non-leader thread ID", async t => {
+    const host = await new FakeHost().setup(t);
+    const task = await host.addProcess(46001, "/origin");
+    task.tids.push(46002);
+    await host.refreshMembership();
+    host.blockedPids = [task.pid];
+    const thread = succeeded(await call("getProcessInfo", { pid: 46002 }));
+    assert.equal(thread.pid, 46002);
+    assert.equal(thread.tgid, 46001);
+    const failure = rejected(await call("attachProcess", { group: "job1", pid: 46002, expectedStartTicks: thread.startTicks }));
+    assert.equal(failure.code, "NOT_PROCESS_LEADER");
+    assert.equal(task.group, "/origin");
+    assert.equal(host.controlWrites.length, 0);
+});
+
+test("a blocked process in a descendant group prevents ancestor quota and shares changes", async t => {
+    const host = await new FakeHost().setup(t);
+    await host.addGroup("dg-managed/job1/child");
+    await host.addProcess(46001, "/dg-managed/job1/child");
+    host.blockedPids = [46001];
+    for (const [tool, params] of [
+        ["setCpuQuota", { group: "job1", quotaUs: 30000 }],
+        ["setCpuShares", { group: "job1", shares: 2048 }]
+    ] as const) {
+        const failure = rejected(await call(tool, params));
+        assert.equal(failure.code, "BLOCKED_GROUP_MEMBER");
+    }
+    assert.equal(await host.value("cpu.cfs_quota_us"), "-1");
+    assert.equal(await host.value("cpu.shares"), "1024");
+    assert.equal(host.controlWrites.length, 0);
+});
+
+test("after a PID is blocked, detach can restore membership before policy rollback is retried", async t => {
+    const host = await new FakeHost().setup(t);
+    const task = await host.addProcess(46001, "/origin");
+    const attached = succeeded(await call("attachProcess", { group: "job1", pid: task.pid, expectedStartTicks: task.start }));
+    succeeded(await call("setCpuQuota", { group: "job1", quotaUs: 30000, snapshotId: attached.snapshotId }));
+    host.blockedPids = [task.pid];
+    const writes = host.controlWrites.length;
+    const failure = rejected(await call("restoreCgroupPolicy", { snapshotId: attached.snapshotId }));
+    assert.equal(failure.code, "BLOCKED_GROUP_MEMBER");
+    assert.equal(await host.value("cpu.cfs_quota_us"), "30000");
+    assert.equal(host.controlWrites.length, writes);
+    assert.equal(task.group, "/dg-managed/job1");
+
+    succeeded(await call("detachProcess", { snapshotId: attached.snapshotId, pid: task.pid }));
+    assert.equal(task.group, "/origin");
+    succeeded(await call("restoreCgroupPolicy", { snapshotId: attached.snapshotId }));
+    assert.equal(await host.value("cpu.cfs_quota_us"), "-1");
+});
+
+test("invalid policy JSON rejects mutations instead of silently treating the blocklist as empty", async t => {
+    const host = await new FakeHost().setup(t);
+    const task = await host.addProcess(46001, "/origin");
+    host.policyText = '{"blockedPids":[';
+    rejected(await call("attachProcess", { group: "job1", pid: task.pid, expectedStartTicks: task.start }));
+    rejected(await call("setCpuQuota", { group: "job1", quotaUs: 30000 }));
+    assert.equal(task.group, "/origin");
+    assert.equal(await host.value("cpu.cfs_quota_us"), "-1");
+    assert.equal(host.controlWrites.length, 0);
+});
+
+test("process listing classifies protected tasks and filters by an exact command name", async t => {
+    const host = await new FakeHost().setup(t);
+    const ordinary = await host.addProcess(46001, "/origin", "yes");
+    const blocked = await host.addProcess(46002, "/origin", "yes");
+    await host.addProcess(46003, "/origin", "yes-helper");
+    const kernelThread = await host.addProcess(46004, "/origin", "kworker/test");
+    kernelThread.flags = 0x00200000;
+    const realtime = await host.addProcess(46005, "/origin", "realtime");
+    realtime.policy = 1;
+    host.blockedPids = [blocked.pid];
+
+    const listed = succeeded(await call("listProcesses", { limit: 200 }));
+    const byPid = new Map<number, any>(listed.processes.map((entry: any) => [entry.pid, entry]));
+    assert.equal(byPid.get(ordinary.pid)?.policyAllowed, true);
+    assert.equal(byPid.get(ordinary.pid)?.startTicks, ordinary.start);
+    for (const pid of [1, process.pid, blocked.pid, kernelThread.pid, realtime.pid]) {
+        const entry = byPid.get(pid);
+        assert.ok(entry, `missing classified PID ${pid}`);
+        assert.equal(entry.policyAllowed, false, `PID ${pid} must not be attachable`);
+        assert.ok(entry.blockedReason, `PID ${pid} needs an explanation`);
+    }
+
+    const exact = succeeded(await call("listProcesses", { command: "yes", limit: 200 }));
+    assert.deepEqual(exact.processes.map((entry: any) => entry.pid).sort((a: number, b: number) => a - b), [46001, 46002]);
+    const limited = succeeded(await call("listProcesses", { command: "yes", limit: 1 }));
+    assert.equal(limited.processes.length, 1);
+    assert.equal(limited.processes[0].command, "yes");
+    assert.equal(host.controlWrites.length, 0);
+    assert.deepEqual(host.mkdirCalls, []);
 });
 
 test("quota and shares can share a transaction and restore in reverse order", async t => {
