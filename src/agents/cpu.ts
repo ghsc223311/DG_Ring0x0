@@ -31,6 +31,9 @@ Rules:
 - 使用现有工具收集真实的指标数据。
 - 严禁伪造系统数据。
 - 区分 CPU 利用率与平均负载。
+- 用户询问后端选择或要求变更 CPU 策略时，先调用 plan_cpu_backend。只有用户明确接受 cgroup 作为替代路径，才将 allowCgroupFallback 设为 true。
+- 后端计划只描述候选路径。收到 blocked 或 confirmation_required 时，说明原因并停止写操作。使用 cgroup 工具前仍须确认用户授权、目标与范围。
+- sched_ext 试验由操作者运行；内核不支持或已有调度器时，解释阻塞原因。不要把 cgroup 配额或权重描述成已完成调度器试验。
 - 用户明确要求进行 cgroup 实测时，使用已注册的 cgroup Tools 执行测试。
 - 操作范围限于 DG_CGROUP_ROOT 下本次新建的测试组，以及用户指定并授权的测试 PID。
 - 操作前查询进程身份和原始 cgroup 归属。

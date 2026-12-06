@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit",
     "pi": "node --env-file=.env node_modules/.bin/pi",
     "cgroup:policy": "node --import tsx scripts/cgroup-policy.ts",
-    "sched-ext:trial": "node --import tsx scripts/sched-ext-trial.ts"
+    "sched-ext:trial": "node --import tsx scripts/sched-ext-trial.ts",
+    "sched-ext:benchmark": "node --import tsx scripts/sched-ext-trial.ts --benchmark"
   },
   "repository": {
     "type": "git",

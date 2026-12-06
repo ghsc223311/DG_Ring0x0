@@ -31,6 +31,7 @@ import {
 } from "./memory.js";
 
 import { getSchedExtStatus } from "./schedExt.js";
+import { planCpuBackend } from "./cpuBackend.js";
 
 export const cpuTools = [
     // 系統 CPU 資訊
@@ -38,6 +39,7 @@ export const cpuTools = [
     getCpuUsage,
     getLoadAverage,
     getSchedExtStatus,
+    planCpuBackend,
 
     // Cgroup 環境與進程查詢
     detectCgroup,

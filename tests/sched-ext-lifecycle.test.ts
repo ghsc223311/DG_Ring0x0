@@ -58,7 +58,11 @@ test("does not start or signal anything when a scheduler is already active", asy
 
 test("wrong scheduler identity fails the trial and stops the owned process", async () => {
     const trial = fixture();
-    const result = await runSchedExtTrial({ ...trial.options, expectedScheduler: "other_ops" });
+    const result = await runSchedExtTrial({
+        ...trial.options,
+        expectedScheduler: "other_ops",
+        startWorkload() { assert.fail("workload must not start before scheduler verification"); }
+    });
     assert.equal(result.success, false);
     assert.equal(result.restored, true);
     assert.match(String(result.executionError), /Unexpected scheduler/);
@@ -123,4 +127,71 @@ test("interruption during the final active status read does not report success",
     assert.equal(result.success, false);
     assert.equal(result.restored, true);
     assert.match(String(result.executionError), /interrupted during status read/);
+});
+
+test("workload starts only under the verified scheduler and reports its exit and time", async () => {
+    const trial = fixture();
+    const result = await runSchedExtTrial({
+        ...trial.options,
+        durationMs: 100,
+        startWorkload() {
+            assert.equal(trial.starts, 1);
+            return {
+                exited: true, error: undefined, exitCode: 0, signalCode: null, elapsedMs: 4.2,
+                stop() { assert.fail("completed workload must not be signalled"); }
+            };
+        }
+    });
+    assert.equal(result.success, true);
+    assert.equal(result.restored, true);
+    assert.deepEqual(result.workload, { elapsedMs: 4.2, exitCode: 0, signal: null });
+});
+
+test("a failed workload preserves the exit code and still restores sched_ext", async () => {
+    const trial = fixture();
+    const result = await runSchedExtTrial({
+        ...trial.options,
+        durationMs: 100,
+        startWorkload: () => ({
+            exited: true, error: undefined, exitCode: 7, signalCode: null, elapsedMs: 4,
+            stop() { assert.fail("completed workload must not be signalled"); }
+        })
+    });
+    assert.equal(result.success, false);
+    assert.equal(result.restored, true);
+    assert.equal(result.workload?.exitCode, 7);
+    assert.match(String(result.executionError), /Workload failed/);
+});
+
+test("full-switch benchmark rejects partial scheduling without starting the workload", async () => {
+    const trial = fixture();
+    const result = await runSchedExtTrial({
+        ...trial.options,
+        requireSwitchAll: true,
+        startWorkload() { assert.fail("partial mode cannot produce a full-switch sample"); }
+    });
+    assert.equal(result.success, false);
+    assert.equal(result.restored, true);
+    assert.match(String(result.executionError), /switch_all=1/);
+});
+
+test("workload timeout stops the workload before restoring the scheduler", async () => {
+    const trial = fixture();
+    let exited = false;
+    const result = await runSchedExtTrial({
+        ...trial.options,
+        startWorkload: () => ({
+            get exited() { return exited; },
+            error: undefined, exitCode: null, signalCode: null, elapsedMs: 1,
+            stop(signal) {
+                assert.equal(signal, "SIGKILL");
+                assert.deepEqual(trial.signals, []);
+                exited = true;
+            }
+        })
+    });
+    assert.equal(result.success, false);
+    assert.equal(result.restored, true);
+    assert.match(String(result.executionError), /Workload exceeded/);
+    assert.deepEqual(trial.signals, ["SIGINT"]);
 });

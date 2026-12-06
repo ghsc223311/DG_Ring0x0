@@ -59,10 +59,24 @@ async function detectKernelSupport(kernelRelease: string) {
     const bootConfig = await readOptionalFile(`/boot/config-${kernelRelease}`);
     return bootConfig ? parseKernelConfig(bootConfig.toString("utf8")) : "unknown";
 }
-export async function readSchedExtField(field: "state" | "root/ops" | "enable_seq"): Promise<string | null> {
+export async function readSchedExtField(field: "state" | "root/ops" | "enable_seq" | "switch_all"): Promise<string | null> {
     const value = await readOptionalFile(`${schedExtDir}/${field}`);
     return value?.toString("utf8").trim() || null;
 }
+
+export async function readSchedExtStatus() {
+    const rawState = await readSchedExtField("state");
+    const state: "enabled" | "disabled" | "unknown" =
+        rawState === "enabled" || rawState === "disabled" ? rawState : "unknown";
+    const kernelRelease = release();
+    return {
+        kernelRelease,
+        support: state === "unknown" ? await detectKernelSupport(kernelRelease) : "supported" as const,
+        state,
+        scheduler: state === "enabled" ? await readSchedExtField("root/ops") : null
+    };
+}
+
 //是否支持sched_ext
 export const getSchedExtStatus = defineTool({
     name: "get_sched_ext_status",
@@ -73,22 +87,7 @@ export const getSchedExtStatus = defineTool({
     execute: async () => {
         policyCheck("cpu", "get_sched_ext_status");
 
-        const rawState = await readSchedExtField("state");
-        const state = rawState === "enabled" || rawState === "disabled"
-            ? rawState
-            : "unknown";
-
-        const kernelRelease = release();
-        const support = state === "unknown"
-            ? await detectKernelSupport(kernelRelease)
-            : "supported";
-
-        const data = {
-        kernelRelease,
-        support,
-        state,
-            scheduler: state === "enabled" ? await readSchedExtField("root/ops") : null
-        };
+        const data = await readSchedExtStatus();
 
         return {
             content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
