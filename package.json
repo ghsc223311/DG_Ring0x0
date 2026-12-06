@@ -9,7 +9,8 @@
     "dev": "node --watch --env-file-if-exists=.env --import tsx --import ./scripts/start-agent.ts src/cli.ts",
     "typecheck": "tsc --noEmit",
     "pi": "node --env-file=.env node_modules/.bin/pi",
-    "cgroup:policy": "node --import tsx scripts/cgroup-policy.ts"
+    "cgroup:policy": "node --import tsx scripts/cgroup-policy.ts",
+    "sched-ext:trial": "node --import tsx scripts/sched-ext-trial.ts"
   },
   "repository": {
     "type": "git",

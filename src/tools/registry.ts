@@ -30,11 +30,14 @@ import {
     getMemoryInfo
 } from "./memory.js";
 
+import { getSchedExtStatus } from "./schedExt.js";
+
 export const cpuTools = [
     // 系統 CPU 資訊
     getCpuInfo,
     getCpuUsage,
     getLoadAverage,
+    getSchedExtStatus,
 
     // Cgroup 環境與進程查詢
     detectCgroup,
