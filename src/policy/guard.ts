@@ -12,6 +12,7 @@ const permissions: Record<string, string[]> = {
         // Cgroup 查詢
         "detect_cgroup",
         "list_cgroups",
+        "list_processes",
         "get_process_info",
         "get_process_cgroup",
         "list_cgroup_processes",

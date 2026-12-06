@@ -1,12 +1,17 @@
 
+import { readFile } from "node:fs/promises";
+
 import { runAgent } from "../core/runtime.js";
 import { cpuTools } from "../tools/registry.js";
+
+const cgroupSkillPath = new URL("../../skills/cgroup-v1-cpu/SKILL.md", import.meta.url);
 
 export async function cpuAgent(
     task: string
 ): Promise<string> {
 
     console.log(`[CPU Agent] Task: ${task}`);
+    const cgroupSkill = await readFile(cgroupSkillPath, "utf8");
 
     return runAgent({
         name: "CPU Agent",
@@ -33,6 +38,10 @@ Rules:
 - 测试完成或中途失败时，使用快照尝试恢复，并核对实际恢复结果。
 - 必须实际调用工具；只能报告工具返回的数据，不能把操作计划描述为已执行。
 - 提供基于证据且简明扼要的结果。
+
+处理 cgroup v1 任务时，按下方 Skill 执行。上述规则优先。
+
+${cgroupSkill}
         `,
 
         tools: cpuTools

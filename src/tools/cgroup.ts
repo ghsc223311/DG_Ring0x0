@@ -628,6 +628,7 @@ export const listProcesses = defineTool({
     parameters: Type.Object({ command: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
         limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })) }, { additionalProperties: false }),
     execute: async (_id, params, signal) => invoke("list_processes", async () => {
+        if (process.platform !== "linux") fail("UNSUPPORTED_OS", "cgroup Tools 只能在 Linux 上執行");
         const limit = params.limit ?? 50;
         if (!Number.isInteger(limit) || limit < 1 || limit > 200) fail("INVALID_LIMIT", "limit 必須在 1–200 之間");
         const rules = await controlRules();

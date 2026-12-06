@@ -7,6 +7,7 @@ import {
 import {
     detectCgroup,
     listCgroups,
+    listProcesses,
     getProcessInfo,
     getProcessCgroup,
     createCgroup,
@@ -38,6 +39,7 @@ export const cpuTools = [
     // Cgroup 環境與進程查詢
     detectCgroup,
     listCgroups,
+    listProcesses,
     getProcessInfo,
     getProcessCgroup,
     listCgroupProcesses,
