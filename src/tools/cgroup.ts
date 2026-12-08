@@ -798,12 +798,18 @@ export const getCpuQuota = defineTool({
     parameters: GroupParams,
     execute: async (_id, params, signal) => invoke("get_cpu_quota", async () => {
         const ctx = await context(), dir = await groupDirectory(ctx, params.group), current = await policy(dir);
-        return { path: dir.path, ...current, percentOfOneCore: current.quotaUs < 0 ? null : current.quotaUs / current.periodUs * 100, ancestors: await ancestors(ctx, dir) };
+        return { path: dir.path, ...current, groupIdentity: { dev: dir.dev, ino: dir.ino },
+            percentOfOneCore: current.quotaUs < 0 ? null : current.quotaUs / current.periodUs * 100, ancestors: await ancestors(ctx, dir) };
     }, false, signal)
 });
 
-async function changePolicy(name: string, field: "cpu.cfs_quota_us" | "cpu.shares", requested: number, id?: string) {
+async function changePolicy(name: string, field: "cpu.cfs_quota_us" | "cpu.shares", requested: number, id?: string,
+    expectedQuota?: { quotaUs: number; periodUs: number; groupIdentity: { dev: string; ino: string } }) {
     const ctx = await context(), dir = await groupDirectory(ctx, name), beforePolicy = await policy(dir);
+    if (expectedQuota && (expectedQuota.quotaUs !== beforePolicy.quotaUs || expectedQuota.periodUs !== beforePolicy.periodUs ||
+        expectedQuota.groupIdentity.dev !== dir.dev || expectedQuota.groupIdentity.ino !== dir.ino)) {
+        fail("CONFIG_CONFLICT", "目標控制組、配額或週期在採樣後變更，停止寫入");
+    }
     if (field === "cpu.cfs_quota_us") {
         if (!Number.isSafeInteger(requested) || (requested !== -1 && requested < 1000)) fail("INVALID_QUOTA", "quotaUs 必須為 -1 或至少 1000 的整數，單位 µs");
         if (requested !== -1 && (beforePolicy.burstUs ?? 0) > requested) fail("INVALID_QUOTA", "Quota 不能小於現有 Burst；本工具不會偷偷修改 Burst");
@@ -833,8 +839,16 @@ async function changePolicy(name: string, field: "cpu.cfs_quota_us" | "cpu.share
 
 export const setCpuQuota = defineTool({
     name: "set_cpu_quota", label: "設定 CPU 配額", description: "以微秒設定整組 CPU Quota，保持現有 Period/Burst；先保存快照再寫入讀回。例：Period=100000，quotaUs=30000 表示單核等價30%",
-    parameters: Type.Object({ ...MutationParams, quotaUs: Type.Integer({ minimum: -1, maximum: Number.MAX_SAFE_INTEGER }) }, { additionalProperties: false }),
-    execute: async (_id, params, signal) => invoke("set_cpu_quota", () => changePolicy(params.group, "cpu.cfs_quota_us", params.quotaUs, params.snapshotId), true, signal)
+    parameters: Type.Object({
+        ...MutationParams,
+        quotaUs: Type.Integer({ minimum: -1, maximum: Number.MAX_SAFE_INTEGER }),
+        expectedQuota: Type.Optional(Type.Object({
+            quotaUs: Type.Integer(), periodUs: Type.Integer({ minimum: 1 }),
+            groupIdentity: Type.Object({ dev: Type.String(), ino: Type.String() }, { additionalProperties: false })
+        }, { additionalProperties: false }))
+    }, { additionalProperties: false }),
+    execute: async (_id, params, signal) => invoke("set_cpu_quota", () =>
+        changePolicy(params.group, "cpu.cfs_quota_us", params.quotaUs, params.snapshotId, params.expectedQuota), true, signal)
 });
 
 export const getCpuShares = defineTool({

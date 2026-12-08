@@ -101,10 +101,59 @@ node --import tsx --input-type=module -e "import { planCpuBackend } from './src/
 
 若要驗收組配額降級，可將參數換為 `{ goal: 'limit_group_cpu', preferSchedExt: true, allowCgroupFallback: true }`。當 cgroup v1 可寫且已確認 sched_ext 停用或不受支援時，會返回候選方案。要驗證未同意降級的情況，可移除 `allowCgroupFallback`，同一主機應返回 `confirmation_required`。實際寫入仍依 Agent 的授權範圍規則及原有工具的進程身份、配置和快照檢查。
 
+## 前台延遲保護
+
+在同一台 Linux 主機上運行前台服務和已明確選定的背景工作。把背景工作放入既有、無子組的受管 cgroup v1 CPU 組，主機需提供 cpuacct 和 `/proc/pressure/cpu`。sched_ext 必須已停用或明確不受支援。
+
+```sh
+npm run cpu:guard -- watch background 200
+```
+
+將 `background` 換成實際組名。`200` 表示臨時上限相當於兩個邏輯 CPU 的合計時間。命令可逐行讀取即時測得的前台請求耗時，單位是毫秒。
+
+最近三次有效延遲都達到 200 ms、樣本橫跨至少 1 秒、CPU 等待時間比例達到 5%，且目標組的 CPU 用量高於指定上限時才套用臨時配額。連續三次恢復到 120 ms 以內、限額後三次讀數的中位數改善不足 10%、超過 5 秒沒有新讀數，或試驗窗口到期時，都會恢復原配額。修改前的快照 ID 會出現在 `applying` 日誌。
+
+按 Ctrl+C 結束後檢查 `restored` 日誌。若進程被強制終止而沒有恢復，在同一 Linux 環境中用日誌裡的快照 ID 恢復：
+
+```sh
+npm run cpu:guard -- restore <snapshot-id>
+```
+
+### 從 VS Code Remote SSH 自動採集補全延遲
+
+此入口支援遠端的 clangd C/C++ 補全。它計算代理收到補全請求、到收到語言服務回覆的時間，將毫秒數送給 `cpu:guard`。VS Code 視窗渲染與網路傳輸時間不包含在這個數字中。代理維持原有協議資料流，採集端只輸出數字。
+
+在 openEuler 的專案根目錄執行，並確認遠端擴充程序的 PATH 可找到 `node` 和 `clangd`。
+
+```sh
+node -v
+clangd --version
+chmod +x scripts/clangd-with-latency.mjs
+realpath scripts/clangd-with-latency.mjs
+```
+
+在 VS Code 的 **遠端設定** 將 `clangd.path` 設為最後一行輸出的絕對路徑，再重啟 clangd。守護命令和 VS Code Remote SSH 使用同一個 Linux 帳號時，可在另一個 SSH 終端使用預設的私有管道：
+
+```sh
+latency_dir="$HOME/.local/state/dg-ring0x0/completion"
+mkdir -p -m 700 "$latency_dir"
+fifo="$latency_dir/samples"
+[ -p "$fifo" ] || mkfifo -m 600 "$fifo"
+
+test ! -L "$latency_dir" && test -O "$latency_dir" && test "$(stat -c %a "$latency_dir")" = 700 &&
+test ! -L "$fifo" && test -p "$fifo" && test -O "$fifo" && test "$(stat -c %a "$fifo")" = 600 && (
+  exec 3<>"$fifo"
+  npm run cpu:guard -- watch background 200 <&3
+)
+```
+
+將 `background` 換成你的背景組名。在 VS Code 開啟 C/C++ 檔案並觸發補全，終端應出現含 `latencyMs` 的 `measurement`。有 CPU 競爭和持續慢樣本時，再檢查 `limited` 與 `restored`。若 clangd 不在預設 PATH，可在遠端擴充環境設定 `CLANGD_BINARY` 為實際執行檔。
+
 # 測試
 ```sh
 npm run typecheck
-node --import tsx --test tests/sched-ext-lifecycle.test.ts tests/sched-ext-benchmark.test.ts tests/cpu-backend.test.ts
+node --import tsx --test tests/sched-ext-lifecycle.test.ts tests/sched-ext-benchmark.test.ts tests/cpu-backend.test.ts tests/foreground-cpu-guard.test.ts
+node --test tests/completion-latency.test.mjs
 # 在 Linux 環境運行 cgroup 測試
 node --import tsx --test tests/cgroup.test.ts tests/cgroup-policy.test.ts tests/cgroup-root.test.ts
 ```

@@ -1,12 +1,12 @@
 import { spawn } from "node:child_process";
 import { access, constants, stat } from "node:fs/promises";
-import { createServer } from "node:net";
 import { arch, cpus, release } from "node:os";
 import { isAbsolute } from "node:path";
 
 import { compareScheduling, formatBenchmarkReport } from "../src/core/schedExtBenchmark.js";
 import { runDefaultTrial, runSchedExtTrial } from "../src/core/schedExtLifecycle.js";
 import { readSchedExtField } from "../src/tools/schedExt.js";
+import { acquireCpuOperationLock } from "./cpu-operation-lock.js";
 
 async function readStatus(checkSwitchAll: boolean) {
     const enableSeq = await readSchedExtField("enable_seq");
@@ -44,11 +44,7 @@ async function main() {
     await access(binary, constants.X_OK);
 
     // An abstract socket releases the lock when the command exits and leaves no stale file.
-    const lock = createServer(socket => socket.destroy());
-    await new Promise<void>((resolve, reject) => {
-        lock.once("error", reject);
-        lock.listen("\0dg-ring0x0-sched-ext-trial", resolve);
-    });
+    const lock = await acquireCpuOperationLock();
 
     const controller = new AbortController();
     const interrupt = () => controller.abort(new Error("Trial interrupted by operator"));

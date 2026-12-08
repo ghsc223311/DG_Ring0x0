@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit",
     "pi": "node --env-file=.env node_modules/.bin/pi",
     "cgroup:policy": "node --import tsx scripts/cgroup-policy.ts",
+    "cpu:guard": "node --env-file-if-exists=.env --import tsx scripts/foreground-cpu-guard.ts",
     "sched-ext:trial": "node --import tsx scripts/sched-ext-trial.ts",
     "sched-ext:benchmark": "node --import tsx scripts/sched-ext-trial.ts --benchmark"
   },
