@@ -149,10 +149,27 @@ test ! -L "$fifo" && test -p "$fifo" && test -O "$fifo" && test "$(stat -c %a "$
 
 將 `background` 換成你的背景組名。在 VS Code 開啟 C/C++ 檔案並觸發補全，終端應出現含 `latencyMs` 的 `measurement`。有 CPU 競爭和持續慢樣本時，再檢查 `limited` 與 `restored`。若 clangd 不在預設 PATH，可在遠端擴充環境設定 `CLANGD_BINARY` 為實際執行檔。
 
+### 前台卡頓自動診斷
+
+沿用專案的模型與 API 設定。在上面的管道命令中，將 `npm run cpu:guard -- watch background 200 <&3` 換成 `npm run cpu:monitor <&3`。同一個 FIFO 一次由一個命令讀取。
+
+監控在最近 5 秒內收到連續三個至少 200 ms 的樣本，且首尾間隔至少 1 秒時，透過 Supervisor 的程式路由委派 CPU Agent。CPU Agent 只可讀取系統 CPU 使用率和平均負載。診斷不需要 cgroup 或 PSI，也不會調整配額。連續三個樣本回到 120 ms 以內且首尾間隔至少 1 秒，或樣本中斷至少 5 秒後，可觸發下一次診斷。
+
+也可用模擬樣本快速驗收觸發流程：
+
+```sh
+for ms in 80 90 100 230 240 250 260; do
+  printf '%s\n' "$ms"
+  sleep 1
+done | npm run --silent cpu:monitor
+```
+
+前 3 筆樣本維持監控。後 4 筆慢樣本只產生一次 `foreground_degraded` 和一次 `agent_dispatch`。模型回覆後輸出 `diagnosis_completed`。模型失敗時輸出 `diagnosis_failed`，監控繼續讀取樣本。若新的卡頓事件發生時仍有診斷在執行，該次事件記為 `diagnosis_skipped`。
+
 # 測試
 ```sh
 npm run typecheck
-node --import tsx --test tests/sched-ext-lifecycle.test.ts tests/sched-ext-benchmark.test.ts tests/cpu-backend.test.ts tests/foreground-cpu-guard.test.ts
+node --import tsx --test tests/sched-ext-lifecycle.test.ts tests/sched-ext-benchmark.test.ts tests/cpu-backend.test.ts tests/foreground-cpu-guard.test.ts tests/foreground-latency-monitor.test.ts
 node --test tests/completion-latency.test.mjs
 # 在 Linux 環境運行 cgroup 測試
 node --import tsx --test tests/cgroup.test.ts tests/cgroup-policy.test.ts tests/cgroup-root.test.ts

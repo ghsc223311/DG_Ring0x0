@@ -3,9 +3,18 @@ export const foregroundCpuPolicy = {
     minCpuPressure: 5, maxLimitMs: 15000, cooldownMs: 10000, minImprovement: 0.1
 };
 
-interface LatencySample {
+export interface LatencySample {
     atMs: number;
     elapsedMs: number;
+}
+
+export function recentLatencySamples(recent: LatencySample[], samples: LatencySample[], nowMs: number) {
+    return [...recent, ...samples].filter(sample => nowMs - sample.atMs < foregroundCpuPolicy.sampleAgeMs).slice(-3);
+}
+
+export function hasSustainedLatency(samples: LatencySample[], matches: (ms: number) => boolean) {
+    return samples.length === 3 && samples[2].atMs - samples[0].atMs >= foregroundCpuPolicy.minSampleSpanMs &&
+        samples.every(sample => matches(sample.elapsedMs));
 }
 
 interface Observation {
@@ -61,7 +70,7 @@ export async function guardForegroundCpu(options: GuardOptions) {
             const limitedSince = active?.atMs;
             const currentSamples = limitedSince === undefined ? samples : samples.filter(sample => sample.atMs >= limitedSince);
             newestSampleAt = currentSamples.at(-1)?.atMs ?? newestSampleAt;
-            recent = [...recent, ...currentSamples].filter(sample => nowMs - sample.atMs < policy.sampleAgeMs).slice(-3);
+            recent = recentLatencySamples(recent, currentSamples, nowMs);
             const latest = recent;
             const enoughSamples = latest.length === 3 && latest[2].atMs - latest[0].atMs >= policy.minSampleSpanMs;
 
@@ -78,7 +87,7 @@ export async function guardForegroundCpu(options: GuardOptions) {
                 continue;
             }
 
-            if (nowMs < nextEligibleAt || !enoughSamples || !latest.every(sample => sample.elapsedMs >= policy.slowMs) ||
+            if (nowMs < nextEligibleAt || !hasSustainedLatency(latest, ms => ms >= policy.slowMs) ||
                 cpuPressure < policy.minCpuPressure || backgroundCpu <= options.limitPercent) continue;
 
             const before = await options.readQuota();

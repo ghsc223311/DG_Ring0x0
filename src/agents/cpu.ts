@@ -3,8 +3,20 @@ import { readFile } from "node:fs/promises";
 
 import { runAgent } from "../core/runtime.js";
 import { cpuTools } from "../tools/registry.js";
+import { getCpuUsage, getLoadAverage } from "../tools/cpu.js";
 
 const cgroupSkillPath = new URL("../../skills/cgroup-v1-cpu/SKILL.md", import.meta.url);
+
+export function diagnoseForegroundLatency(latencyMs: readonly number[]): Promise<string> {
+    return runAgent({
+        name: "CPU Agent",
+        systemPrompt: `你是 DG_Ring0x0 的 CPU 诊断智能体。请调用 CPU 使用率和平均负载工具，结合前台延迟报告观察结果。
+区分异常发生时的延迟与随后采集的系统指标。系统平均数据不足以确定卡顿原因时，明确说明证据不足。
+仅提供只读诊断，使用中文简要回答。`,
+        tools: [getCpuUsage, getLoadAverage],
+        isolated: true
+    }, `远端 clangd 代码补全连续响应缓慢，最近三个样本（ms）：${latencyMs.join(", ")}。请诊断是否有 CPU 争用的证据。`);
+}
 
 export async function cpuAgent(
     task: string

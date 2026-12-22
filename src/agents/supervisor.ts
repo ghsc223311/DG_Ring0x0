@@ -5,8 +5,13 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { createRuntime } from "../core/runtime.js";
 import { policyCheck } from "../policy/guard.js";
 
-import { cpuAgent } from "./cpu.js";
+import { cpuAgent, diagnoseForegroundLatency } from "./cpu.js";
 import { memoryAgent } from "./memory.js";
+
+export function dispatchForegroundLatency(latencyMs: readonly number[]) {
+    policyCheck("supervisor", "delegate_cpu");
+    return diagnoseForegroundLatency(latencyMs);
+}
 
 const delegateCpu = defineTool({
     name: "delegate_cpu",
