@@ -9,7 +9,11 @@
     "dev": "node --watch --env-file-if-exists=.env --import tsx --import ./scripts/start-agent.ts src/cli.ts",
     "typecheck": "tsc --noEmit",
     "pi": "node --env-file=.env node_modules/.bin/pi",
-    "cgroup:policy": "node --import tsx scripts/cgroup-policy.ts"
+    "cgroup:policy": "node --import tsx scripts/cgroup-policy.ts",
+    "cpu:guard": "node --env-file-if-exists=.env --import tsx scripts/foreground-cpu-guard.ts",
+    "cpu:monitor": "node --env-file-if-exists=.env --import tsx scripts/foreground-latency-monitor.ts",
+    "sched-ext:trial": "node --import tsx scripts/sched-ext-trial.ts",
+    "sched-ext:benchmark": "node --import tsx scripts/sched-ext-trial.ts --benchmark"
   },
   "repository": {
     "type": "git",

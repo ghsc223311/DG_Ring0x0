@@ -42,6 +42,7 @@ description: >-
 |---|---|
 | `detect_cgroup` | 返回實際層級、版本、掛載點、Controller、可讀寫能力及不可用原因。 |
 | `list_cgroups` | 列出指定管理範圍內的組及子組。 |
+| `list_processes` | 列出可見進程及策略判斷，可按命令名精確匹配。選定目標後再查詢身份與歸屬。 |
 | `get_process_info` | 返回 PID、名稱、UID、啟動時間、調度類別與進程身份資訊。 |
 | `get_process_cgroup` | 返回指定進程及必要線程的各層級歸屬。 |
 | `create_cgroup` | 在已授權父組內建立控制組；返回實際路徑及是否由本次操作建立。 |

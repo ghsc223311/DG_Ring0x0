@@ -11,6 +11,7 @@ export interface AgentConfig {
     name: string;
     systemPrompt: string;
     tools: ToolDefinition[];
+    isolated?: boolean;
 }
 
 export async function createRuntime(config: AgentConfig) {
@@ -18,6 +19,7 @@ export async function createRuntime(config: AgentConfig) {
     const loader = new DefaultResourceLoader({
         cwd: process.cwd(),
         agentDir: getAgentDir(),
+        ...(config.isolated && { noExtensions: true, noSkills: true, noPromptTemplates: true, noContextFiles: true }),
         systemPromptOverride: () => config.systemPrompt
     })
 
@@ -45,8 +47,14 @@ export async function runAgent(
     try {
         await session.prompt(task);
 
-        return session.getLastAssistantText()
-            ?? "No response from agent";
+        const response = session.getLastAssistantText();
+        if (config.isolated) {
+            const last = session.messages.at(-1);
+            if (last?.role !== "assistant" || last.stopReason !== "stop" || !response) {
+                throw new Error(last?.role === "assistant" ? last.errorMessage ?? "CPU Agent returned no complete diagnosis" : "CPU Agent returned no diagnosis");
+            }
+        }
+        return response ?? "No response from agent";
 
     } finally {
         session.dispose();

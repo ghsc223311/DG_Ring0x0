@@ -5,8 +5,13 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { createRuntime } from "../core/runtime.js";
 import { policyCheck } from "../policy/guard.js";
 
-import { cpuAgent } from "./cpu.js";
+import { cpuAgent, diagnoseForegroundLatency } from "./cpu.js";
 import { memoryAgent } from "./memory.js";
+
+export function dispatchForegroundLatency(latencyMs: readonly number[]) {
+    policyCheck("supervisor", "delegate_cpu");
+    return diagnoseForegroundLatency(latencyMs);
+}
 
 const delegateCpu = defineTool({
     name: "delegate_cpu",
@@ -92,6 +97,7 @@ DG_Ring0x0 是一个自适应的 Linux 资源管理框架。
 
 Rules:
 - 将资源分析任务委托给专业代理。
+- CPU 后端选择委托给 CPU Agent，原样传达用户目标、指定后端，以及用户是否明确接受降级。
 - 绝不捏造性能指标。
 - 将用户明确授权的 cgroup 实测完整委派给 CPU Agent。
 - 委派时完整传递目标 PID、测试组名、测试步骤和恢复要求。
