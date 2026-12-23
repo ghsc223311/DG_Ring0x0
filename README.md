@@ -6,14 +6,47 @@
 
 開發環境為 openEuler 24.03 LTS SP3 x86_64，需要 Node.js 22.19 或更新版本及 npm。
 
+需要 Bash、Node.js ≥ 22.19、npm、curl 及 util-linux 的 flock。腳本在專案根目錄執行，無需 Docker。建議一般使用者啟動監控，調度器試驗另在隔離 VM 執行。
+
 ~~~sh
 git clone https://github.com/ghsc223311/DG_Ring0x0.git
 cd DG_Ring0x0
-npm ci
-cp -n .env_exmaple .env
+./install.sh
+./start.sh
+./status.sh
+curl -fsS http://127.0.0.1:8788/api/status
+./restart.sh
+./stop.sh
 ~~~
 
-在 `.env` 設定模型 API 金鑰，例如 `DEEPSEEK_API_KEY`。執行 `npm run pi` 並以 `/model` 選擇模型，按 Ctrl+S 儲存預設模型。退出後執行 `npm start`，可輸入「查看当前 CPU 信息」。
+安裝會以 npm ci 按鎖檔重建 node_modules 並檢查型別，保留現有 .env。重新安裝前先停止服務和互動 CLI。啟動只監聽本機，預設不呼叫模型。可用 `./start.sh --port 18888`，重啟沿用埠號。日誌在 `.dg-runtime/runtime.log`，下次啟動會替換。status 退出碼 0、1、3 分別代表正常、健康檢查失敗、未運行。
+
+### 使用 Agent
+
+在 `.env` 設定模型 API 金鑰，例如 `DEEPSEEK_API_KEY`。執行 `npm run pi` 並以 `/model` 選擇模型，按 Ctrl+S 儲存預設模型。退出後使用以下入口。互動模式沿用原 cgroup 初始化，需要對應權限。一次性任務會讓四個專家進行唯讀診斷，會使用模型額度。詳見 [Runtime](cmd/runtime/README.md)。
+
+~~~sh
+./agent.sh "分析 CPU、記憶體、網路和安全設定"
+./agent.sh
+~~~
+
+## 可重現負載測試
+
+`./test.sh` 執行型別與回歸測試。`./benchmark.sh` 在現有調度器下各執行一次短負載，不啟用 SCX，也不呼叫模型。
+
+| 場景 | 固定工作量 | 觀察重點 |
+| --- | --- | --- |
+| cpu | 12 個計算執行緒各 300 批 | 整體完成時間 |
+| wakeup | 8 個執行緒各等待 300 次 2 ms | 計時器 P99 |
+| mixed | 10 個計算執行緒與 2 個週期喚醒執行緒 | 吞吐與前台等待的取捨 |
+
+在隔離 VM 上對照預設調度器與可信的 SCX 執行檔。需先確認 sched_ext 已停用、權限足夠、支援 switch_all，並以實際核心登記的 ops 名稱替換第二個參數。下例使用本機測過的版本。
+
+~~~sh
+./benchmark.sh /root/.cargo/bin/scx_rusty rusty_1.1.5_x86_64_unknown_linux_gnu 4
+~~~
+
+每組交替先後順序，失敗中止。輸出在每次獨立的 `.dg-runtime/bench-*/`，包含環境、每輪 Markdown、原始日誌和 summary.md。總耗時含 Node 啟動，計時器等待含 2 ms 目標時間及事件迴圈開銷。正式比較應固定 VM 核數、背景負載及版本，增加輪數並檢查離群值。這是固定調度器對照，未評估 Agent 自主選擇策略。
 
 ## 前台卡頓診斷
 
