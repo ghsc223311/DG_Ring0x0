@@ -17,14 +17,16 @@ if (isMainThread) {
     await Promise.all(workers.map(worker => once(worker, "message")));
     const results = workers.map(worker => once(worker, "message").then(([value]) => value));
     const start = performance.now();
+    const initial = process.cpuUsage();
     Atomics.store(gate, 0, 1);
     Atomics.notify(gate, 0);
     const reports = await Promise.all(results);
     await Promise.all(completed);
+    const cpu = process.cpuUsage(initial);
     const delays = reports.flatMap(r => r.delays).sort((a, b) => a - b);
     const percentile = p => delays.length ? delays[Math.ceil(p * delays.length) - 1] : null;
     console.log(JSON.stringify({
-        scenario, workers: count, workMs: performance.now() - start,
+        scenario, workers: count, cpuMs: (cpu.user + cpu.system) / 1000, workMs: performance.now() - start,
         samples: delays.length, timerP50Ms: percentile(.5), timerP99Ms: percentile(.99),
         checksum: reports.reduce((sum, report) => sum + report.value, 0)
     }));

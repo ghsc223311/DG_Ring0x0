@@ -14,7 +14,7 @@ type Log = (event: string, data: Record<string, unknown>) => void;
 const agents = { cpu: cpuDiagnostics, memory: memoryDiagnostics,
     network: networkDiagnostics, security: securityDiagnostics };
 
-export async function diagnose(task: string, log: Log, run = runAgent) {
+export async function diagnose(task: string, log: Log, run = runAgent, experiment?: { observations: string; instructions: string }) {
     policyCheck("supervisor", "read_knowledge");
     const knowledge = JSON.parse(await readFile(new URL("./knowledge.json", import.meta.url), "utf8"));
     const reports: Partial<Record<Role, string>> = {};
@@ -39,7 +39,7 @@ export async function diagnose(task: string, log: Log, run = runAgent) {
             const report = await run({
                 ...config, tools: scoped,
                 systemPrompt: config.systemPrompt + "\n必須逐一呼叫提供的唯讀工具，引用數據，用繁體中文在 150 字內回報。資料不足請明示。" + knowledge[role]
-            }, objective);
+            }, experiment ? objective + "\n獨立試跑的匿名工作負載數據（與現在工具採樣時間不同）：" + experiment.observations : objective);
             if (evidence.size !== scoped.length) throw new Error("Incomplete evidence");
             reports[role] = report;
             log("agent_completed", { role, report });
@@ -65,7 +65,7 @@ export async function diagnose(task: string, log: Log, run = runAgent) {
 
     const summary = await run({
         name: "Supervisor Agent", isolated: true, tools: [delegate],
-        systemPrompt: "你是資源管控 Supervisor。先依據需求拆解四個角色的調查目標，必須呼叫一次 delegate_team。收到結果後用繁體中文整合報告，註明失敗角色，勿替其推測結果。" + knowledge.supervisor
+        systemPrompt: "你是資源管控 Supervisor。先依據需求拆解四個角色的調查目標，必須呼叫一次 delegate_team。收到結果後用繁體中文整合報告，註明失敗角色，勿替其推測結果。" + knowledge.supervisor + (experiment?.instructions ?? "")
     }, task);
     if (!batch || failed.length === roles.length) throw new Error("No specialist results");
     return { summary, reports, failed, partial: failed.length > 0 };

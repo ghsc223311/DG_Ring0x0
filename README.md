@@ -30,6 +30,16 @@ curl -fsS http://127.0.0.1:8788/api/status
 ./agent.sh
 ~~~
 
+## 多 Agent 調度決策對照
+
+在隔離 VM 配好 PI 模型後，使用可信的 SCX 路徑與對應 ops 名稱。下例會多次短暫切換全機調度器並呼叫模型。
+
+~~~sh
+./decision.sh /root/.cargo/bin/scx_rusty rusty_1.1.5_x86_64_unknown_linux_gnu 6
+~~~
+
+[決策測試集與判讀方式](bench/DECISION.md)涵蓋匿名試跑、四個專家委派、Supervisor 決策、三臂交叉比較與退回預設策略。報告位於 `.dg-runtime/decision-*/`。
+
 ## 可重現負載測試
 
 `./test.sh` 執行型別與回歸測試。`./benchmark.sh` 在現有調度器下各執行一次短負載，不啟用 SCX，也不呼叫模型。
