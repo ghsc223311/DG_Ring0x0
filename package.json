@@ -5,6 +5,7 @@
   "main": "index.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
+    "runtime": "node --env-file-if-exists=.env --import tsx cmd/runtime/main.ts",
     "start": "node --env-file-if-exists=.env --import tsx --import ./scripts/start-agent.ts src/cli.ts",
     "dev": "node --watch --env-file-if-exists=.env --import tsx --import ./scripts/start-agent.ts src/cli.ts",
     "typecheck": "tsc --noEmit",

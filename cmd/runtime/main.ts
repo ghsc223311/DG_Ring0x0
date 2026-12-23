@@ -1,0 +1,94 @@
+import { createServer } from "node:http";
+import { createInterface } from "node:readline";
+import { parseArgs } from "node:util";
+import { dispatchForegroundLatency } from "../../src/agents/supervisor.js";
+import { createForegroundLatencyMonitor } from "../../src/core/foregroundLatencyMonitor.js";
+import { createSampler } from "./metrics.js";
+
+const { values } = parseArgs({ options: {
+    port: { type: "string", default: "8788" },
+    stdin: { type: "boolean" }, diagnose: { type: "boolean" }
+} });
+const port = Number(values.port);
+if (!Number.isInteger(port) || port < 0 || port > 65535 || !values.port?.trim()) {
+    throw new Error("Expected --port 0..65535");
+}
+if (values.diagnose && !values.stdin) throw new Error("--diagnose requires --stdin");
+
+const sample = createSampler();
+let latest = await sample();
+let healthy = true;
+let sampling = false;
+let pending: Promise<void> | undefined;
+let lastLatencyMs: number | null = null;
+const events: Record<string, unknown>[] = [];
+function record(event: string, details: Record<string, unknown> = {}) {
+    const entry = { at: new Date().toISOString(), event, ...details };
+    events.push(entry);
+    if (events.length > 32) events.shift();
+    console.log(JSON.stringify(entry));
+}
+
+const observe = createForegroundLatencyMonitor(latencyMs => {
+    record("foreground_degraded", { latencyMs, metrics: latest });
+    if (!values.diagnose) return;
+    if (pending) return record("diagnosis_skipped", { reason: "busy" });
+    record("agent_dispatch", { agent: "CPU Agent" });
+    pending = Promise.resolve().then(() => dispatchForegroundLatency(latencyMs))
+        .then(result => record("diagnosis_completed", { result, metrics: latest }))
+        .catch(() => record("diagnosis_failed"))
+        .finally(() => { pending = undefined; });
+});
+
+const server = createServer((req, res) => {
+    const send = (code: number, body: unknown) => {
+        res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        res.end(JSON.stringify(body));
+    };
+    if (req.method !== "GET") return send(405, { error: "GET only" });
+    if (req.url === "/api/health") return send(healthy ? 200 : 503, { healthy, lastSample: latest.at });
+    if (req.url === "/api/status") return send(200, {
+        healthy, latest, lastLatencyMs, diagnosing: Boolean(pending), events
+    });
+    send(404, { error: "unknown endpoint" });
+});
+
+server.listen(port, "127.0.0.1", () => {
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("No TCP listener");
+    record("listening", { port: addr.port });
+    const timer = setInterval(async () => {
+        if (sampling) return;
+        sampling = true;
+        try {
+            latest = await sample();
+            if (!healthy) record("sampling_recovered");
+            healthy = true;
+        } catch {
+            if (healthy) record("sampling_failed");
+            healthy = false;
+        } finally {
+            sampling = false;
+        }
+    }, 1000);
+
+    const input = values.stdin ? createInterface({ input: process.stdin, terminal: false }) : undefined;
+    input?.on("line", line => {
+        const elapsedMs = Number(line);
+        if (!line.trim() || !Number.isFinite(elapsedMs) || elapsedMs < 0) {
+            return record("invalid_latency");
+        }
+        lastLatencyMs = elapsedMs;
+        observe({ elapsedMs, atMs: performance.now() });
+    });
+
+    function stop() {
+        clearInterval(timer);
+        input?.close();
+        process.stdin.pause();
+        server.close();
+        setTimeout(() => process.exit(1), 10000).unref();
+    }
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+});
