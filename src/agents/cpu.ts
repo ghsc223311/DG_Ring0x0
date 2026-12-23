@@ -2,7 +2,7 @@
 import { readFile } from "node:fs/promises";
 
 import { runAgent } from "../core/runtime.js";
-import { cpuTools } from "../tools/registry.js";
+import { cpuTools, diagnosticCpuTools } from "../tools/registry.js";
 import { getCpuUsage, getLoadAverage } from "../tools/cpu.js";
 
 const cgroupSkillPath = new URL("../../skills/cgroup-v1-cpu/SKILL.md", import.meta.url);
@@ -62,4 +62,12 @@ ${cgroupSkill}
         tools: cpuTools
 
     }, task);
+}
+
+export async function cpuDiagnostics() {
+    const skill = await readFile(new URL("../../skills/cpu-diagnostics/SKILL.md", import.meta.url), "utf8");
+    return {
+        name: "CPU Agent", tools: diagnosticCpuTools, isolated: true,
+        systemPrompt: "你是 CPU Agent，依據下列 Skill 用唯讀工具取得實測證據。用使用者語言簡明回答。\n" + skill
+    };
 }

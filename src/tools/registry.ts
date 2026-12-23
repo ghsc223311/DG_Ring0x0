@@ -71,6 +71,9 @@ export const cpuTools = [
     restoreCgroupPolicy
 ];
 
-export const memoryTools = [
-    getMemoryInfo
-];
+import { network, sockets, tcp, security, kernel, processControls, swap, paging } from "./diagnostics.js";
+
+export const memoryTools = [getMemoryInfo, swap, paging];
+export const networkTools = [network, sockets, tcp];
+export const securityTools = [security, kernel, processControls];
+export const diagnosticCpuTools = [getCpuInfo, getCpuUsage, getLoadAverage, getSchedExtStatus];

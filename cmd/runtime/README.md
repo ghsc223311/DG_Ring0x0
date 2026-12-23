@@ -9,6 +9,23 @@ curl -s http://127.0.0.1:8788/api/status
 
 每秒重新讀取主機 CPU、I/O 等待、平均負載、記憶體、PSI 和 sched_ext 狀態。第一筆 CPU 尚無時間差，缺失的 PSI 也以 null 表示。採樣失敗時 health 回傳 503，status 保留最後成功時間和資料。trialPlan 沿用 CPU 後端選擇器，由操作者另行執行試驗。服務不寫入 cgroup，也不切換調度器。
 
+## 多 Agent 診斷
+
+~~~sh
+npm run runtime -- --task "檢查目前主機資源瓶頸與安全設定"
+~~~
+
+單次任務與自動診斷共用 team.ts。Supervisor 讀取 knowledge.json，使用 delegate_team 分解任務。四個獨立 PI 工作階段只取得本角色的工具和診斷指引。工具在讀取系統資料之前執行 policyCheck。
+
+| Agent | 唯讀工具 |
+| --- | --- |
+| CPU | get_cpu_info、get_cpu_usage、get_load_average、get_sched_ext_status |
+| Memory | get_memory_info、get_swap_info、get_paging_delta |
+| Network | get_network_delta、get_socket_summary、get_tcp_stats |
+| Security | get_security_status、get_kernel_restrictions、get_runtime_controls |
+
+每輪都會啟動四個角色，模型會收到任務與上述量測資料。呼叫有費用。缺少工具結果的報告不採納，Supervisor 只整合成功者。查看 diagnosis_completed 的 reports、failed 和 summary。單次模式退出碼 0 表示完整，2 表示部分成功，1 表示失敗。互動模式 npm start 可按需委派四個角色。runtime 會從 skills/<角色>-diagnostics/SKILL.md 載入各自的指引，skill_loaded 事件列出可用工具。原有 cgroup-v1-cpu 供互動 CPU Agent 管控使用。
+
 ## 接入 clangd 補全延遲
 
 使用根目錄 README 的 FIFO 建立和權限檢查步驟，在已開啟 fd 3 的子 Shell 內將 monitor 命令替換為以下命令。同一 FIFO 只使用一個讀取程序。
@@ -17,7 +34,7 @@ curl -s http://127.0.0.1:8788/api/status
 npm run runtime -- --stdin --diagnose <&3
 ~~~
 
-`--stdin` 每行接收一個非負毫秒值，使用現有前台延遲規則。預設只記錄事件。加上 `--diagnose` 會呼叫已設定的模型，透過 Supervisor 委派唯讀 CPU Agent，可能產生 API 費用。診斷期間的新觸發會記為 skipped。status 存放最近 32 筆事件，包含觸發時和診斷完成時的主機指標。介面無驗證，本機其他使用者也能讀取，請勿對外轉發。
+`--stdin` 每行接收一個非負毫秒值，使用現有前台延遲規則。預設只記錄事件。加上 `--diagnose` 會呼叫已設定的模型，透過 Supervisor 並行委派四個唯讀 Agent，可能產生 API 費用。診斷期間的新觸發會記為 skipped。status 存放最近 32 筆事件，包含觸發時和診斷完成時的主機指標。介面無驗證，本機其他使用者也能讀取，請勿對外轉發。
 
 離線檢查可用下列樣本，待 listening 出現後才開始計時。輸入結束後 HTTP 服務仍持續，按 Ctrl+C 結束。
 
