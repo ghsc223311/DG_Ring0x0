@@ -10,6 +10,7 @@ const permissions: Record<string, string[]> = {
         "get_cpu_usage",
         "get_load_average",
         "get_sched_ext_status",
+        "get_ebpf_metrics",
         "plan_cpu_backend",
         // Cgroup 查詢
         "detect_cgroup",
