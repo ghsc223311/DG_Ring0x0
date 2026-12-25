@@ -35,10 +35,18 @@ curl -fsS http://127.0.0.1:8788/api/status
 
 #### 觸發、驗證與回滾
 
-1. **感知負載。** 每秒採樣一次。連續 20 次同時符合 CPU 忙碌率 ≥ 85%、可執行任務數超過邏輯核心數、I/O 等待率 < 10%，且調度器可供試驗時，觸發診斷。
-2. **選擇策略。** Supervisor 委派 CPU、Memory、Network、Security 四個專家。四份報告齊全且 Supervisor 選擇 SCX 時，Runtime 取得操作鎖，重新確認負載、核心狀態與啟用序號。若條件已改變，跳過本次切換。
-3. **驗證效果。** 載入後核對調度器名稱及 `switch_all=1`。以 Runtime 事件迴圈的 10 ms 計時器延遲為指標，比較切換前後各五秒的每秒 P99 平均值。首次改善至少 5% 才暫時保留。這項指標反映 Runtime 響應度，應用程式吞吐量需另行量測。
-4. **回復預設。** 每次試驗最長 60 秒。若首次改善不足、延遲比基線高出超過 20%、採樣中斷，或連續三次出現 CPU 忙碌率低於 70% 或可執行數不超過核心數，會提早卸載。執行 `./stop.sh` 也會要求回復。Runtime 核對卸載結果，每次決策結束後冷卻 5 分鐘。
+Runtime 每秒讀取一次 `/proc`，以 PID 和啟動時間辨識進程。`latest.processes` 顯示 CPU 用量最高的 32 個活躍進程，100% 代表一個邏輯核心。`latest.workload` 顯示本次負載類別和相關進程 ID。
+
+| 類別 | 觀察條件 | 背景動作 |
+| --- | --- | --- |
+| `host` | 全機 CPU 忙碌率 ≥ 85%，可執行任務數超過邏輯核心數 | 持續 20 次後請多 Agent 評估試驗 |
+| `pinned` | 至少兩個可執行的單執行緒進程只允許在同一核心運行，合計佔用 ≥ 85% 單核 | 即使整機仍有空閒核心，持續 20 次後也會評估。保留原 CPU 親和性 |
+| `hot` | 未達上述爭用條件，但有進程連續 20 次佔用 ≥ 80% 單核 | 記錄 `process_hot`，可觸發一次多 Agent 唯讀診斷，結果見 `auto.lastDiagnosis` |
+| `normal` | 其餘狀況 | 繼續採樣 |
+
+1. **選擇策略。** `host` 和 `pinned` 都要求 I/O 等待率 < 10%。Supervisor 委派 CPU、Memory、Network、Security 四位專家。報告齊全後，可保留預設調度器或從 `rusty`（原始參數）、`throughput`（同一個 Rusty 的過載時間片設為 5 ms，需版本支援）選擇一至兩組有順序的試驗。SCX 影響全機。Runtime 取得操作鎖，重新核對負載、目標進程、核心狀態與啟用序號後才會執行。
+2. **驗證效果。** 用切換前 5 次採樣作基線，跳過切換中的一筆。同一批進程的基線寫入量達 1 MiB/s 時比較 `wchar` 每秒速率（含 `/dev/null`），其他情況比較組內最低進程 CPU 份額，作為公平性參考。這些數值不能直接代表應用吞吐或請求延遲。每 5 個新樣本算一輪，最多三輪。有兩輪改善至少 5% 才暫時保留。兩輪未達標則卸載，記為 `no_workload_gain`。
+3. **回復及改試備選。** 每組最長 60 秒。目標消失、採樣中斷、負載消退、主要指標或目標總 CPU 下降超過 5%，或 Runtime 事件迴圈 P99 的五次均值上升超過 20%，都會提前卸載。只有首選收益不足、確認已回復且 Supervisor 指定備選時，才重新採集預設調度器的基線並試第二組。性能退化或回復出錯會停止當輪試驗。調度決策後冷卻 5 分鐘。
 
 #### 查看目前狀態
 
@@ -49,17 +57,21 @@ cat /sys/kernel/sched_ext/state
 grep '"event":"auto_' .dg-runtime/runtime.log | tail -n 15
 ~~~
 
-若啟動時指定了其他埠，請替換上面的 `8788`。在 API 回應中查看 `auto.phase` 和 `auto.cooldownSeconds`。
+若啟動時指定了其他埠，請替換上面的 `8788`。在 API 回應中查看 `auto.phase`、`auto.activeProfile`、`auto.lastResult`、`auto.lastOutcome` 和 `auto.cooldownSeconds`。
 
 | 階段 | 含義 |
 | --- | --- |
 | `watching` | 持續採樣，冷卻結束後可再次觸發 |
-| `deciding` | 四個專家與 Supervisor 正在分析負載 |
-| `starting`、`verifying` | 正在載入調度器或比較切換前後的延遲 |
-| `holding` | 首次驗證通過，暫時保留 SCX |
+| `diagnosing` | 專家與 Supervisor 正在診斷進程熱點，僅讀取資訊 |
+| `deciding` | 四個專家與 Supervisor 正在分析爭用和選擇策略 |
+| `starting`、`verifying` | 正在載入調度器或比較切換前後的進程指標 |
+| `rebaseline` | 首選已卸載，採集備選的比較基線 |
+| `holding` | 兩輪驗證通過，暫時保留 SCX 並持續監測 |
 | `recovery_failed` | 無法確認已回復預設，暫停自動調度，請檢查核心狀態和日誌 |
 
-若 `auto` 為 `null`，請檢查 `DG_AUTO_SCX` 設定和日誌中的 `auto_unavailable`。日誌中的 `auto_choice` 記錄模型建議，`auto_active` 表示核心已啟用 SCX，`auto_finished` 的 `restored: true` 表示已確認回復。
+若 `auto` 為 `null`，請檢查 `DG_AUTO_SCX` 設定和日誌中的 `auto_unavailable`。日誌中的 `auto_choice` 記錄模型建議，`auto_active` 表示核心已啟用 SCX。`auto_verified` 的 `metric` 是本次比較指標，`ratio` 是相對基線的倍數，1.05 表示提升 5%。`auto_retained` 表示已達保留條件。`auto_finished` 的 `restored: true` 表示核心已回到預設調度器。
+
+例如單個 `yes > /dev/null` 可以觸發熱點診斷。兩個 `yes` 都用 `taskset` 綁在同一顆可用核心，則可以觀察 `pinned`。只在隔離 VM 測試，模型分析期間仍會繼續採樣，若目標進程退出或負載改變，會取消過期分析，新的爭用可重新累積 20 次採樣。等待模型最長 180 秒，超時會放棄本次操作。啟用模型時，會將目標 PID、執行緒數、CPU 用量、單核綁定、寫入速率等診斷資料傳給所選模型。
 
 ### 使用 Agent
 

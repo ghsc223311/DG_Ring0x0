@@ -1,5 +1,7 @@
+import { classify } from "./pressure.js";
+import { createWorkloadSampler } from "./workload.js";
 import { readFile } from "node:fs/promises";
-import { loadavg } from "node:os";
+import { cpus, loadavg } from "node:os";
 import { readSchedExtField, readSchedExtStatus } from "../../src/tools/schedExt.js";
 import { selectCpuBackend } from "../../src/core/cpuBackend.js";
 
@@ -19,12 +21,14 @@ async function pressure(resource: string) {
 }
 
 export function createSampler() {
+    const cores = cpus().length;
+    const sampleTasks = createWorkloadSampler();
     let previous: number[] = [];
     return async () => {
-        const [stat, memory, sched, seq, cpu, io, mem] = await Promise.all([
+        const [stat, memory, sched, seq, cpu, io, mem, processes] = await Promise.all([
             readFile("/proc/stat", "utf8"), readFile("/proc/meminfo", "utf8"),
             readSchedExtStatus(), readSchedExtField("enable_seq"),
-            pressure("cpu"), pressure("io"), pressure("memory")
+            pressure("cpu"), pressure("io"), pressure("memory"), sampleTasks()
         ]);
         const ticks = stat.split("\n", 1)[0].trim().split(/\s+/).slice(1).map(Number);
         const usage = cpuDelta(previous, ticks);
@@ -33,8 +37,10 @@ export function createSampler() {
             const value = memory.match(new RegExp("^" + field + ":\\s+(\\d+)", "m"));
             return value ? Number(value[1]) : null;
         };
+        const runnable = Number(stat.match(/^procs_running\s+(\d+)/m)?.[1] ?? 0);
+        const workload = classify(processes, cores, runnable, usage);
         return {
-            enableSeq: seq, runnable: Number(stat.match(/^procs_running\s+(\d+)/m)?.[1] ?? 0),
+            workload, processes, enableSeq: seq, runnable,
             at: new Date().toISOString(), cpu: usage, loadAvg: loadavg(),
             memoryKiB: { total: kib("MemTotal"), available: kib("MemAvailable") },
             pressureSomeAvg10Pct: { cpu, io, memory: mem },

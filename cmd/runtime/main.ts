@@ -60,9 +60,11 @@ async function startServer() {
         };
         if (req.method !== "GET") return send(405, { error: "GET only" });
         if (req.url === "/api/health") return send(healthy ? 200 : 503, { healthy, lastSample: latest.at });
-        if (req.url === "/api/status") return send(200, {
-            healthy, latest, lastLatencyMs, auto: auto?.state() ?? null, diagnosing: Boolean(pending) || auto?.state().phase === "deciding", events
-        });
+        if (req.url === "/api/status") {
+            const state = auto?.state() ?? null;
+            const diagnosing = Boolean(pending) || state?.phase === "diagnosing" || state?.phase === "deciding";
+            return send(200, { healthy, latest, lastLatencyMs, auto: state, diagnosing, events });
+        }
         send(404, { error: "unknown endpoint" });
     });
 

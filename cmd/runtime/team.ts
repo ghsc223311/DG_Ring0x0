@@ -14,7 +14,11 @@ type Log = (event: string, data: Record<string, unknown>) => void;
 const agents = { cpu: cpuDiagnostics, memory: memoryDiagnostics,
     network: networkDiagnostics, security: securityDiagnostics };
 
-export async function diagnose(task: string, log: Log, run = runAgent, experiment?: { observations: string; instructions: string }) {
+export async function diagnose(task: string, log: Log, run = runAgent, experiment?: {
+    observations: string; instructions: string; signal?: AbortSignal
+}) {
+    const signal = experiment?.signal;
+    signal?.throwIfAborted();
     policyCheck("supervisor", "read_knowledge");
     const knowledge = JSON.parse(await readFile(new URL("./knowledge.json", import.meta.url), "utf8"));
     const reports: Partial<Record<Role, string>> = {};
@@ -22,6 +26,7 @@ export async function diagnose(task: string, log: Log, run = runAgent, experimen
 
     async function worker(role: Role, objective: string) {
         try {
+            signal?.throwIfAborted();
             policyCheck("supervisor", "delegate_" + role);
             log("agent_dispatch", { role, objective });
             const evidence = new Set<string>();
@@ -30,7 +35,9 @@ export async function diagnose(task: string, log: Log, run = runAgent, experimen
             const scoped = config.tools.map((tool: ToolDefinition): ToolDefinition => ({
                 ...tool,
                 async execute(...args) {
+                    signal?.throwIfAborted();
                     const result = await tool.execute(...args);
+                    signal?.throwIfAborted();
                     evidence.add(tool.name);
                     log("tool_result", { role, tool: tool.name, data: result.details });
                     return result;
@@ -39,11 +46,13 @@ export async function diagnose(task: string, log: Log, run = runAgent, experimen
             const report = await run({
                 ...config, tools: scoped,
                 systemPrompt: config.systemPrompt + "\n必須逐一呼叫提供的唯讀工具，引用數據，用繁體中文在 150 字內回報。資料不足請明示。" + knowledge[role]
-            }, experiment ? objective + "\n先前採集的工作負載數據（與現在工具採樣時間不同）：" + experiment.observations : objective);
+            }, experiment ? objective + "\n先前採集的工作負載數據（與現在工具採樣時間不同）：" + experiment.observations : objective, signal);
+            signal?.throwIfAborted();
             if (evidence.size !== scoped.length) throw new Error("Incomplete evidence");
             reports[role] = report;
             log("agent_completed", { role, report });
         } catch {
+            if (signal?.aborted) return;
             failed.push(role);
             log("agent_failed", { role });
         }
@@ -66,7 +75,8 @@ export async function diagnose(task: string, log: Log, run = runAgent, experimen
     const summary = await run({
         name: "Supervisor Agent", isolated: true, tools: [delegate],
         systemPrompt: "你是資源管控 Supervisor。先依據需求拆解四個角色的調查目標，必須呼叫一次 delegate_team。收到結果後用繁體中文整合報告，註明失敗角色，勿替其推測結果。" + knowledge.supervisor + (experiment?.instructions ?? "")
-    }, task);
+    }, task, signal);
+    signal?.throwIfAborted();
     if (!batch || failed.length === roles.length) throw new Error("No specialist results");
     return { summary, reports, failed, partial: failed.length > 0 };
 }

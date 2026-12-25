@@ -39,13 +39,19 @@ export async function createRuntime(config: AgentConfig) {
 
 export async function runAgent(
     config: AgentConfig,
-    task: string
+    task: string,
+    signal?: AbortSignal
 ): Promise<string> {
+    signal?.throwIfAborted();
 
     const session = await createRuntime(config);
+    const abort = () => { void session.abort().catch(() => {}); };
 
     try {
+        signal?.throwIfAborted();
+        signal?.addEventListener("abort", abort, { once: true });
         await session.prompt(task);
+        signal?.throwIfAborted();
 
         const response = session.getLastAssistantText();
         if (config.isolated) {
@@ -57,6 +63,7 @@ export async function runAgent(
         return response ?? "No response from agent";
 
     } finally {
+        signal?.removeEventListener("abort", abort);
         session.dispose();
     }
 }

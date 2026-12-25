@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import type { AgentConfig } from "../src/core/runtime.js";
 import { policyCheck } from "../src/policy/guard.js";
 import { diagnose } from "../cmd/runtime/team.js";
-import { totals } from "../src/tools/diagnostics.js";
+import { processControls, totals } from "../src/tools/diagnostics.js";
 
 test("no cross-role delegation or writes for new specialists", () => {
     assert.throws(() => policyCheck("network", "get_security_status"));
@@ -91,4 +91,11 @@ test("each diagnostic Skill loads and every scoped probe passes policy on Linux"
     assert.deepEqual(result.failed, []);
     assert.equal(tools.size, 13);
     assert.equal(skills.size, 4);
+});
+
+test("runtime controls identify the observing Agent, independent of workload PIDs",
+    { skip: process.platform !== "linux" }, async () => {
+    const result = await processControls.execute("self", {}, undefined, undefined, {} as never);
+    assert.equal((result.details as { pid: number }).pid, process.pid);
+    assert.equal((result.details as { scope: string }).scope, "agent_self");
 });

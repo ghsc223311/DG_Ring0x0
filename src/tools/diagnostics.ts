@@ -113,5 +113,7 @@ export const kernel = probe("security", "get_kernel_restrictions", "查核核心
         await readFile("/proc/sys/kernel/" + key, "utf8").then(s => s.trim()).catch(() => null)])));
 });
 
-export const processControls = probe("security", "get_runtime_controls", "查核本 Agent 進程的 seccomp 與 NoNewPrivs", async () =>
-    counters(await readFile("/proc/self/status", "utf8"), ["NoNewPrivs", "Seccomp", "Seccomp_filters"]));
+export const processControls = probe("security", "get_runtime_controls", "查核本 Agent 進程的 seccomp 與 NoNewPrivs", async () => ({
+    scope: "agent_self", pid: process.pid,
+    ...counters(await readFile("/proc/self/status", "utf8"), ["NoNewPrivs", "Seccomp", "Seccomp_filters"])
+}));
