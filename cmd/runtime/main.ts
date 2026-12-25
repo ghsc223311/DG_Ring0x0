@@ -1,3 +1,4 @@
+import { createAuto } from "./auto.js";
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
@@ -6,7 +7,7 @@ import { createForegroundLatencyMonitor } from "../../src/core/foregroundLatency
 import { createSampler } from "./metrics.js";
 
 const { values } = parseArgs({ options: {
-    task: { type: "string" },
+    auto: { type: "boolean" }, task: { type: "string" },
     port: { type: "string", default: "8788" },
     stdin: { type: "boolean" }, diagnose: { type: "boolean" }
 } });
@@ -51,6 +52,7 @@ async function startServer() {
             .finally(() => { pending = undefined; });
     });
 
+    let auto: ReturnType<typeof createAuto>;
     const server = createServer((req, res) => {
         const send = (code: number, body: unknown) => {
             res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
@@ -59,7 +61,7 @@ async function startServer() {
         if (req.method !== "GET") return send(405, { error: "GET only" });
         if (req.url === "/api/health") return send(healthy ? 200 : 503, { healthy, lastSample: latest.at });
         if (req.url === "/api/status") return send(200, {
-            healthy, latest, lastLatencyMs, diagnosing: Boolean(pending), events
+            healthy, latest, lastLatencyMs, auto: auto?.state() ?? null, diagnosing: Boolean(pending) || auto?.state().phase === "deciding", events
         });
         send(404, { error: "unknown endpoint" });
     });
@@ -68,14 +70,17 @@ async function startServer() {
         const addr = server.address();
         if (!addr || typeof addr === "string") throw new Error("No TCP listener");
         record("listening", { port: addr.port });
+        if (values.auto && process.env.DG_AUTO_SCX !== "0") auto = createAuto(record);
         const timer = setInterval(async () => {
             if (sampling) return;
             sampling = true;
             try {
                 latest = await sample();
+                auto?.observe(latest);
                 if (!healthy) record("sampling_recovered");
                 healthy = true;
             } catch {
+                auto?.failed();
                 if (healthy) record("sampling_failed");
                 healthy = false;
             } finally {
@@ -94,6 +99,7 @@ async function startServer() {
         });
 
         function stop() {
+            auto?.stop();
             clearInterval(timer);
             input?.close();
             process.stdin.pause();

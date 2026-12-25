@@ -2,12 +2,12 @@
   "version": 1,
   "root": {
     "path": "/sys/fs/cgroup/cpu,cpuacct/dg-ring0x0",
-    "dev": "34",
+    "dev": "33",
     "ino": "25"
   },
   "mountTarget": "/sys/fs/cgroup/cpu,cpuacct",
-  "bootId": "5cc93e12-fed9-4a50-8162-598a1e1bead7",
+  "bootId": "5f38f6a5-08a4-4355-8154-9ac312268172",
   "mountNamespace": "mnt:[4026531832]",
   "pidNamespace": "pid:[4026531836]",
-  "recordedAt": "2026-12-23T12:30:05.518Z"
+  "recordedAt": "2026-12-25T07:13:55.075Z"
 }

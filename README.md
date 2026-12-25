@@ -1,6 +1,12 @@
 # DG_Ring0x0
 
-面向 openEuler 的資源管理 Agent，適用於 OS Competition 2026。Supervisor 委派 CPU 和記憶體診斷，資源控制使用 cgroup v1，sched_ext 用於調度器試驗。
+面向 openEuler 的資源管理 Agent，適用於 OS Competition 2026。Supervisor 委派 CPU、記憶體、網路及安全診斷，資源控制使用 cgroup v1，sched_ext 用於調度器試驗。
+
+## 系統架構
+
+![DG_Ring0x0 多 Agent 系統架構](image/DG_Ring0x0_02.png)
+
+日常互動使用 `./agent.sh`。`./start.sh` 啟用背景調度，HTTP 提供唯讀監控入口。調度器對照由 `./decision.sh` 執行。
 
 ## 安裝與啟動
 
@@ -19,7 +25,41 @@ curl -fsS http://127.0.0.1:8788/api/status
 ./stop.sh
 ~~~
 
-安裝會以 npm ci 按鎖檔重建 node_modules 並檢查型別，保留現有 .env。重新安裝前先停止服務和互動 CLI。啟動只監聽本機，預設不呼叫模型。可用 `./start.sh --port 18888`，重啟沿用埠號。日誌在 `.dg-runtime/runtime.log`，下次啟動會替換。status 退出碼 0、1、3 分別代表正常、健康檢查失敗、未運行。
+安裝會以 npm ci 按鎖檔重建 node_modules 並檢查型別，保留現有 .env。重新安裝前先停止服務和互動 CLI。HTTP 只監聽本機。預設啟用背景調度，持續 CPU 爭用會觸發模型呼叫並可能短暫切換全機調度器。可用 `./start.sh --port 18888`，重啟沿用埠號。日誌在 `.dg-runtime/runtime.log`，下次啟動會替換。status 退出碼 0、1、3 分別代表正常、健康檢查失敗、未運行。
+
+### 背景調度
+
+**執行 `./start.sh` 就能啟動背景監控與自動調度，無需另開 `./agent.sh`。** Runtime 常駐採樣，必要時才透過 Linux 核心的 `sched_ext` 框架載入 `scx_rusty` 調度器。平時看到 `auto.phase` 為 `watching`、核心狀態為 `disabled`，表示服務正在監控，主機使用預設調度器。
+
+啟動前請在 `.env` 設定模型金鑰，透過 `npm run pi` 的 `/model` 選擇模型。自動調度需要核心支援 `sched_ext` 和全量切換，服務帳號須有載入調度器的權限。Runtime 會搜尋 `scx_rusty`，也可在 `.env` 用 `SCX_BINARY` 指定其絕對路徑。若只需要監控，設定 `DG_AUTO_SCX=0` 後執行 `./restart.sh`。
+
+#### 觸發、驗證與回滾
+
+1. **感知負載。** 每秒採樣一次。連續 20 次同時符合 CPU 忙碌率 ≥ 85%、可執行任務數超過邏輯核心數、I/O 等待率 < 10%，且調度器可供試驗時，觸發診斷。
+2. **選擇策略。** Supervisor 委派 CPU、Memory、Network、Security 四個專家。四份報告齊全且 Supervisor 選擇 SCX 時，Runtime 取得操作鎖，重新確認負載、核心狀態與啟用序號。若條件已改變，跳過本次切換。
+3. **驗證效果。** 載入後核對調度器名稱及 `switch_all=1`。以 Runtime 事件迴圈的 10 ms 計時器延遲為指標，比較切換前後各五秒的每秒 P99 平均值。首次改善至少 5% 才暫時保留。這項指標反映 Runtime 響應度，應用程式吞吐量需另行量測。
+4. **回復預設。** 每次試驗最長 60 秒。若首次改善不足、延遲比基線高出超過 20%、採樣中斷，或連續三次出現 CPU 忙碌率低於 70% 或可執行數不超過核心數，會提早卸載。執行 `./stop.sh` 也會要求回復。Runtime 核對卸載結果，每次決策結束後冷卻 5 分鐘。
+
+#### 查看目前狀態
+
+~~~sh
+./status.sh
+curl -fsS http://127.0.0.1:8788/api/status
+cat /sys/kernel/sched_ext/state
+grep '"event":"auto_' .dg-runtime/runtime.log | tail -n 15
+~~~
+
+若啟動時指定了其他埠，請替換上面的 `8788`。在 API 回應中查看 `auto.phase` 和 `auto.cooldownSeconds`。
+
+| 階段 | 含義 |
+| --- | --- |
+| `watching` | 持續採樣，冷卻結束後可再次觸發 |
+| `deciding` | 四個專家與 Supervisor 正在分析負載 |
+| `starting`、`verifying` | 正在載入調度器或比較切換前後的延遲 |
+| `holding` | 首次驗證通過，暫時保留 SCX |
+| `recovery_failed` | 無法確認已回復預設，暫停自動調度，請檢查核心狀態和日誌 |
+
+若 `auto` 為 `null`，請檢查 `DG_AUTO_SCX` 設定和日誌中的 `auto_unavailable`。日誌中的 `auto_choice` 記錄模型建議，`auto_active` 表示核心已啟用 SCX，`auto_finished` 的 `restored: true` 表示已確認回復。
 
 ### 使用 Agent
 
@@ -32,9 +72,13 @@ curl -fsS http://127.0.0.1:8788/api/status
 
 ## 多 Agent 調度決策對照
 
-在隔離 VM 配好 PI 模型後，使用可信的 SCX 路徑與對應 ops 名稱。下例會多次短暫切換全機調度器並呼叫模型。
+在隔離 VM 配好 PI 模型後，可直接執行下列任一命令。下例會多次短暫切換全機調度器並呼叫模型。
 
 ~~~sh
+./decision.sh          # 自動偵測 scx_rusty，預設 6 輪
+./decision.sh 3        # 自動偵測，執行 3 輪
+./decision.sh --help   # 查看用法
+# 手動指定範例
 ./decision.sh /root/.cargo/bin/scx_rusty rusty_1.1.5_x86_64_unknown_linux_gnu 6
 ~~~
 

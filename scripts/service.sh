@@ -66,7 +66,7 @@ start() {
     current=${port:-8788}
     [[ -x node_modules/.bin/tsx ]] || die "Run ./install.sh first"
     runlog=$(mktemp "$dir/start.XXXXXX")
-    nohup node --env-file-if-exists=.env --import tsx cmd/runtime/main.ts --port "$current" \
+    nohup node --env-file-if-exists=.env --import tsx cmd/runtime/main.ts --auto --port "$current" \
         9>&- </dev/null >"$runlog" 2>&1 &
     pid=$!
     birth=$(ticks "$pid") || die "Cannot read PID $pid"

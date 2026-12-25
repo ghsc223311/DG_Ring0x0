@@ -39,7 +39,7 @@ export async function diagnose(task: string, log: Log, run = runAgent, experimen
             const report = await run({
                 ...config, tools: scoped,
                 systemPrompt: config.systemPrompt + "\n必須逐一呼叫提供的唯讀工具，引用數據，用繁體中文在 150 字內回報。資料不足請明示。" + knowledge[role]
-            }, experiment ? objective + "\n獨立試跑的匿名工作負載數據（與現在工具採樣時間不同）：" + experiment.observations : objective);
+            }, experiment ? objective + "\n先前採集的工作負載數據（與現在工具採樣時間不同）：" + experiment.observations : objective);
             if (evidence.size !== scoped.length) throw new Error("Incomplete evidence");
             reports[role] = report;
             log("agent_completed", { role, report });

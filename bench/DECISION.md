@@ -3,10 +3,14 @@
 在隔離的 Linux VM 內執行。這項測試會暫時改變全機調度，需完整的 sched_ext、switch_all、讀取 enable_seq 的能力及載入調度器的權限。先完成 ./install.sh，在 .env 設定金鑰並用 npm run pi 選擇模型。CLI 使用本機指定的可信 SCX 執行檔，模型無法提供程式路徑或參數。
 
 ~~~sh
+./decision.sh          # 自動偵測 scx_rusty，預設 6 輪
+./decision.sh 3        # 自動偵測，執行 3 輪
+./decision.sh --help   # 查看用法
+# 手動指定範例
 ./decision.sh /root/.cargo/bin/scx_rusty rusty_1.1.5_x86_64_unknown_linux_gnu 6
 ~~~
 
-以實際的絕對路徑與 ops 名稱替換上例。預設 6 輪，可選 3 到 30 的 3 倍數。執行期間不要同時跑其他 CPU 實驗。每個場景會呼叫 Supervisor 和四個專家，會使用模型額度。傳送給模型的資料包含試跑數據以及技能獲准讀取的本機狀態。
+自動模式依序查找 ~/.cargo/bin、/usr/local/bin、/usr/bin 和 PATH 中的 scx_rusty，依版本推算 ops 名稱，啟用時核對核心實際登記值。其他調度器可手動指定路徑及 ops 名稱。預設 6 輪，可選 3 到 30 的 3 倍數。執行期間不要同時跑其他 CPU 實驗。每個場景會呼叫 Supervisor 和四個專家，會使用模型額度。傳送給模型的資料包含試跑數據以及技能獲准讀取的本機狀態。
 
 ## 實驗流程
 

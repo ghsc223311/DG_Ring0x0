@@ -34,6 +34,7 @@ export function createSampler() {
             return value ? Number(value[1]) : null;
         };
         return {
+            enableSeq: seq, runnable: Number(stat.match(/^procs_running\s+(\d+)/m)?.[1] ?? 0),
             at: new Date().toISOString(), cpu: usage, loadAvg: loadavg(),
             memoryKiB: { total: kib("MemTotal"), available: kib("MemAvailable") },
             pressureSomeAvg10Pct: { cpu, io, memory: mem },
