@@ -3,3 +3,4 @@
 node_modules/
 ebpf/build/
 /core/ebpf-collector
+/run/
