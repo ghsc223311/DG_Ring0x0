@@ -4,7 +4,7 @@
 
 ## 系統架構
 
-![DG_Ring0x0 多 Agent 系統架構](image/DG_Ring0x0_02.png)
+![DG_Ring0x0 多 Agent 系統架構](image/DG_Ring0x0_03.png)
 
 日常互動使用 `./agent.sh`。`./start.sh` 啟用背景調度，HTTP 提供唯讀監控入口。調度器對照由 `./decision.sh` 執行。
 
