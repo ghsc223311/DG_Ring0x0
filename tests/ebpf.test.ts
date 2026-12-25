@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { classify, distribution, History } from "../src/core/ebpf.js";
 import { compare, parseProcess } from "../src/core/ebpfProc.js";
-import { analyzeSyscalls, type SyscallSample } from "../src/core/syscall.js";
+import { analyzeSyscalls, describeCollector, type SyscallSample } from "../src/core/syscall.js";
+import { explainSlowCall } from "../src/core/syscallErrors.js";
 import { queryEbpf, reportCollector } from "../src/core/ebpfQuery.js";
 import { policyCheck } from "../src/policy/guard.js";
 
@@ -13,6 +14,74 @@ const syscall: SyscallSample = {
         { nr: 0, name: "read", calls: 8, errors: 0, restarts: 0, slow: 0, totalUs: 200, innerCalls: 8, innerUs: 150 }
     ]
 };
+
+test("system sampling skips kernel paths by design; PID fallback retains syscall evidence", () => {
+    function run(pid: number, kernelPaths: boolean, dropped = 0) {
+        const header = { event: "status", pid, kernelPaths, cpu: "active", memory: "active",
+            io: "active", network: "active", syscall: "active" };
+        const bins = Array(24).fill(0);
+        bins[13] = 60;
+        const frame = { event: "sample", intervalMs: 1000, cpu: { wait: bins, targetWait: pid ? bins : null },
+            io: { disk: bins }, memory: {}, network: {},
+            syscall: { ...syscall, scope: pid ? "target" : "system", kernelPaths, dropped } };
+        return reportCollector([header, frame].map(f => JSON.stringify(f)).join("\n"), pid, 1);
+    }
+    const global = run(0, false);
+    assert.equal(global.code, "OK");
+    assert.equal(global.status.kernelPathStatus, "not_requested");
+    assert.deepEqual(global.limitations, []);
+    assert.equal(global.samples[0].syscall?.kernelPathStatus, "not_requested");
+    const degraded = run(42, false);
+    assert.equal(degraded.code, "PARTIAL");
+    assert.equal(degraded.status.kernelPathStatus, "unavailable");
+    assert.equal(degraded.samples[0].syscall?.calls, 10);
+    assert.equal(degraded.samples[0].syscall?.nested, null);
+    const active = run(42, true);
+    assert.equal(active.status.kernelPathStatus, "active");
+    assert.deepEqual(active.samples[0].targetWait?.p95, { minUs: 8192, maxExclusiveUs: 16384 });
+    assert.equal(run(42, true, 1).code, "PARTIAL");
+    for (const [module, expected] of [["disabled", "disabled"], ["unavailable", "syscall_unavailable"]]) {
+        assert.equal(describeCollector({ pid: 0, syscall: module, kernelPaths: false }).kernelPathStatus, expected);
+    }
+});
+
+test("only slow details identify errno; futex timeout and internal restarts remain distinct", () => {
+    const slow = { event: "slow_syscall", name: "futex", elapsedUs: 200150, innerUs: 200130, kernelError: 110 };
+    const output = [{ event: "status", pid: 42, syscall: "active", kernelPaths: true },
+        slow, { event: "sample", syscall }].map(f => JSON.stringify(f)).join("\n");
+    const result = reportCollector(output, 42, 1);
+    assert.equal(result.slowest[0].errorName, "ETIMEDOUT");
+    assert.equal(result.slowest[0].kernelError, 110);
+    assert.match(result.slowest[0].interpretation, /定时等待/);
+    assert.equal(result.samples[0].syscall?.restarts, 1);
+    assert.equal(result.samples[0].syscall?.errors, 1);
+    assert.ok(!("errorName" in result.samples[0].syscall!.topByErrors[0]));
+    for (const kernelError of [512, 513, 514, 516])
+        assert.equal(explainSlowCall({ ...slow, kernelError }).returnKind, "restart");
+    assert.equal(explainSlowCall({ ...slow, kernelError: 11 }).errorName, "EAGAIN");
+    assert.equal(explainSlowCall({ ...slow, kernelError: 0 }).returnKind, "success");
+    const unknown = explainSlowCall({ ...slow, kernelError: 4094 });
+    assert.equal(unknown.errorName, "UNKNOWN");
+    assert.equal(unknown.kernelError, 4094);
+});
+
+test("active sleep is not evidence of CPU contention", () => {
+    const sleep = { ...syscall.entries[0], name: "clock_nanosleep", nr: 230, calls: 1,
+        errors: 0, restarts: 0, totalUs: 100000, innerCalls: 0, innerUs: 0 };
+    const report = analyzeSyscalls({ ...syscall, entries: [sleep] });
+    assert.deepEqual(report.nested, []);
+    assert.equal(report.suggestions.length, 1);
+    assert.match(report.suggestions[0], /主动等待/);
+});
+
+test("CPU Agent loads eBPF guidance alongside the existing cgroup skill", async () => {
+    const { cpuAgentConfig } = await import("../src/agents/cpu.js");
+    const config = await cpuAgentConfig();
+    assert.match(config.systemPrompt, /name: ebpf-diagnostics/);
+    assert.match(config.systemPrompt, /name: cgroup-v1-cpu/);
+    assert.match(config.systemPrompt, /not_requested/);
+    assert.ok(config.tools.some(tool => tool.name === "get_ebpf_metrics"));
+});
 
 test("syscall rankings distinguish nested time, slow waits, errors and restarts", () => {
     const result = analyzeSyscalls(syscall, 16384);

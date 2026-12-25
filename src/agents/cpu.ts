@@ -6,6 +6,7 @@ import { cpuTools } from "../tools/registry.js";
 import { getCpuUsage, getLoadAverage } from "../tools/cpu.js";
 
 const cgroupSkillPath = new URL("../../skills/cgroup-v1-cpu/SKILL.md", import.meta.url);
+const ebpfSkillPath = new URL("../../skills/ebpf-diagnostics/SKILL.md", import.meta.url);
 
 export function diagnoseForegroundLatency(latencyMs: readonly number[]): Promise<string> {
     return runAgent({
@@ -18,14 +19,12 @@ export function diagnoseForegroundLatency(latencyMs: readonly number[]): Promise
     }, `远端 clangd 代码补全连续响应缓慢，最近三个样本（ms）：${latencyMs.join(", ")}。请诊断是否有 CPU 争用的证据。`);
 }
 
-export async function cpuAgent(
-    task: string
-): Promise<string> {
-
-    console.log(`[CPU Agent] Task: ${task}`);
-    const cgroupSkill = await readFile(cgroupSkillPath, "utf8");
-
-    return runAgent({
+export async function cpuAgentConfig() {
+    const [cgroupSkill, ebpfSkill] = await Promise.all([
+        readFile(cgroupSkillPath, "utf8"),
+        readFile(ebpfSkillPath, "utf8")
+    ]);
+    return {
         name: "CPU Agent",
 
         systemPrompt: `
@@ -55,12 +54,19 @@ Rules:
 - 必须实际调用工具；只能报告工具返回的数据，不能把操作计划描述为已执行。
 - 提供基于证据且简明扼要的结果。
 
-处理 cgroup v1 任务时，按下方 Skill 执行。上述规则优先。
+按任务使用对应 Skill，上述规则优先。解释 eBPF 数据时优先使用工具提供的状态含义和返回码解释。
+
+${ebpfSkill}
 
 ${cgroupSkill}
         `,
 
         tools: cpuTools
 
-    }, task);
+    };
+}
+
+export async function cpuAgent(task: string): Promise<string> {
+    console.log(`[CPU Agent] Task: ${task}`);
+    return runAgent(await cpuAgentConfig(), task);
 }

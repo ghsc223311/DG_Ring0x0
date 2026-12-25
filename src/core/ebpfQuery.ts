@@ -1,14 +1,16 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { collectorBinary, distribution, moduleNames, type Sample } from "./ebpf.js";
-import { analyzeSyscalls } from "./syscall.js";
+import { analyzeSyscalls, describeCollector } from "./syscall.js";
+import { explainSlowCall } from "./syscallErrors.js";
 
 const run = promisify(execFile);
 
 export function reportCollector(output: string, pid: number, seconds: number) {
     const frames = output.trim().split("\n").map(line => JSON.parse(line));
-    const status = frames[0];
-    if (status.event !== "status" || status.pid !== pid) throw new Error("Invalid eBPF collector status");
+    const header = frames[0];
+    if (header.event !== "status" || header.pid !== pid) throw new Error("Invalid eBPF collector status");
+    const status = describeCollector(header);
     const exited = frames.some(f => f.event === "target_exit");
     const samples = frames.filter(f => f.event === "sample").map((row: Sample) => {
         const wait = row.cpu?.targetWait ? distribution(row.cpu.targetWait) : null;
@@ -25,14 +27,29 @@ export function reportCollector(output: string, pid: number, seconds: number) {
         };
     });
     const slowest = frames.filter(f => f.event === "slow_syscall")
-        .sort((a, b) => b.elapsedUs - a.elapsedUs).slice(0, 5);
-    const partial = moduleNames.some(name => status[name] !== "active") ||
-        samples.length !== seconds || frames.some(f => f.event === "sample" &&
-            (moduleNames.some(name => !f[name] || f[name].mapErrors || f[name].dropped) || f.syscall?.omitted));
+        .sort((a, b) => b.elapsedUs - a.elapsedUs).slice(0, 5).map(explainSlowCall);
+    const limitations = new Set<string>();
+    if (status.kernelPathStatus === "unavailable" || status.kernelPathStatus === "unknown")
+        limitations.add(status.kernelPathMeaning);
+    if (samples.length !== seconds) limitations.add(`预计 ${seconds} 个采样窗口，实际收到 ${samples.length} 个。`);
+    for (const name of moduleNames) {
+        if (header[name] !== "active") {
+            limitations.add(`${name} 模块状态为 ${header[name] ?? "unknown"}。`);
+            continue;
+        }
+        for (const frame of frames) {
+            if (frame.event !== "sample") continue;
+            const metrics = frame[name];
+            if (!metrics) limitations.add(`${name} 存在缺失窗口。`);
+            if (metrics?.mapErrors) limitations.add(`${name} 映射写入失败，统计可能不完整。`);
+            if (metrics?.dropped || metrics?.omitted) limitations.add(`${name} 事件明细有丢失或截断。`);
+        }
+    }
+    if (frames.some(f => f.event === "sample" && f.omitted)) limitations.add("线程明细已限流。");
     return {
-        code: exited ? "TARGET_EXIT" : partial ? "PARTIAL" : "OK",
-        status, samples, slowest,
-        interpretation: "系统调用耗时含等待，嵌套时间与多线程耗时可能重叠。错误返回含正常超时。建议仅供诊断。"
+        code: exited ? "TARGET_EXIT" : limitations.size ? "PARTIAL" : "OK",
+        status, samples, slowest, limitations: [...limitations],
+        interpretation: "耗时单位为微秒。P95 为左闭右开区间。系统调用包含等待和嵌套耗时，多线程累计可超过窗口时长。errorRate 为 errors/calls，含超时，重启另计。仅慢调用明细提供具体返回码，不能外推至全部调用。"
     };
 }
 

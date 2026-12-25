@@ -4,6 +4,8 @@ import { release } from "node:os";
 import { createInterface } from "node:readline";
 import { collectorBinary as binary, History, moduleNames, summarize } from "./core/ebpf.js";
 import { compare, snapshot } from "./core/ebpfProc.js";
+import { describeCollector } from "./core/syscall.js";
+import { explainSlowCall } from "./core/syscallErrors.js";
 
 const emit = (data: unknown) => console.log(JSON.stringify(data));
 
@@ -17,7 +19,8 @@ const usage = `Linux x86_64 · 只读 eBPF 采集
   sudo core/ebpf-collector 0 10 | npm run --silent ebpf -- pipe
   sudo core/ebpf-collector PID 0 cpu syscall | npm run --silent ebpf -- pipe
 syscall 按 x86_64 原生系统调用号统计已完成的调用，指定 PID 时仅统计该进程，慢调用 ≥10 ms，每秒最多输出 64 条。
-kernelPaths 为真时额外统计 vfs_read、vfs_write 和 futex_wait。嵌套及调度耗时不可与系统调用耗时相加。
+kernelPathStatus 为 not_requested 表示全系统模式正常跳过内部函数。指定 PID 时 active 表示已启用，unavailable 表示回退至基础统计。
+嵌套及调度耗时不可与系统调用耗时相加。慢调用明细包含 errorName 和 errorMeaning。
 errors 表示内核负错误返回，包含正常超时等情况，内部重启单独计数。nr=512 汇总超出范围的编号。
 原生参数依次为 PID、秒数、模块名列表。0 表示不指定进程或持续运行。默认启用所有模块。
 在 watch 终端输入 history 60 查看最近 60 秒。也可向 status.readerPid 发送 SIGUSR2 查看最近 5 分钟。
@@ -113,7 +116,7 @@ async function main() {
                 status = true;
                 pid = frame.pid;
                 io = frame.io === "active";
-                emit({ ...frame, readerPid: process.pid });
+                emit({ ...describeCollector(frame), readerPid: process.pid });
                 if (!moduleNames.some(m => frame[m] === "active")) process.exitCode = 1;
             } else if (!status) throw new Error("Missing collector status");
             else if (frame.event === "baseline") before = snapshot(io);
@@ -125,7 +128,8 @@ async function main() {
                 before = after;
                 history.add(row);
                 emit(row);
-            } else if (["thread", "target_exit", "slow_syscall"].includes(frame.event)) emit(frame);
+            } else if (frame.event === "slow_syscall") emit(explainSlowCall(frame));
+            else if (frame.event === "thread" || frame.event === "target_exit") emit(frame);
             else throw new Error("Invalid collector event");
         }
         if (!status) throw new Error("Collector returned no status");
