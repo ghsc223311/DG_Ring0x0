@@ -23,7 +23,7 @@ export async function inspectRoot(dir: string) {
     const controllers = (await read(root, "cgroup.controllers")).split(/\s+/).filter(Boolean);
     const enabled = (await read(root, "cgroup.subtree_control")).split(/\s+/).filter(Boolean);
     const writable = await access(root, constants.W_OK | constants.X_OK).then(() => true, () => false);
-    const canTrial = root !== mount && controllers.includes("cpu") && enabled.includes("cpu") && writable;
+    const canTrial = (root !== mount || process.geteuid?.() === 0) && controllers.includes("cpu") && enabled.includes("cpu") && writable;
     return { mounted: true as const, root, controllers, enabled, writable, canTrial };
 }
 

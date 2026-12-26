@@ -32,7 +32,7 @@ async function delegated(args: string[], signal?: AbortSignal) {
 function managedMode() {
     if ((process.env.DG_CGROUP_V2_MODE || "auto") !== "auto") return "readonly";
     if (process.env.DG_CGROUP_V2_ROOT) return "manual";
-    return process.getuid?.() === 0 ? "readonly" : "systemd-user";
+    return process.getuid?.() === 0 ? "root" : "systemd-user";
 }
 
 export async function inspectV2(probe = true, signal?: AbortSignal) {
@@ -50,7 +50,7 @@ export async function inspectV2(probe = true, signal?: AbortSignal) {
             return { ...info, mode, canTrial: false, reason: e.stderr?.trim() || e.message };
         }
     }
-    return { ...info, mode, canTrial: mode === "manual" && info.canTrial };
+    return { ...info, mode, canTrial: (mode === "manual" || mode === "root") && info.canTrial };
 }
 
 function reply<T>(details: T) {

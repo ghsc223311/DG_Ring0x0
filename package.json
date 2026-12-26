@@ -10,7 +10,7 @@
     "dev": "node --watch --env-file-if-exists=.env --import tsx --import ./scripts/start-agent.ts src/cli.ts",
     "typecheck": "tsc --noEmit",
     "ebpf": "node --import tsx src/ebpf.ts",
-    "ebpf:build": "make -C ebpf",
+    "ebpf:build": "bash scripts/build-ebpf.sh",
     "ebpf:test": "node --import tsx --test tests/ebpf.test.ts tests/ebpf-interpretation.test.ts",
     "pi": "node --env-file=.env node_modules/.bin/pi",
     "cgroup:policy": "node --import tsx scripts/cgroup-policy.ts",

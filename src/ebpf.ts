@@ -1,3 +1,4 @@
+import "./core/requireRoot.js";
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { release } from "node:os";

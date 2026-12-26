@@ -1,3 +1,4 @@
+import "../../src/core/requireRoot.js";
 import { createAuto } from "./auto.js";
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";

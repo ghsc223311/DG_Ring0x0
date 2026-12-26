@@ -6,48 +6,83 @@
 
 ![DG_Ring0x0 多 Agent 系統架構](image/DG_Ring0x0_03.png)
 
-日常互動使用 `./agent.sh`。`./start.sh` 啟用背景調度，HTTP 提供唯讀監控入口。調度器對照由 `./decision.sh` 執行。
+日常互動使用 `sudo ./agent.sh`。`sudo ./start.sh` 啟用背景調度，HTTP 提供唯讀監控入口。調度器對照由 `sudo ./decision.sh` 執行。
 
 ## 安裝與啟動
 
-開發環境為 openEuler 24.03 LTS SP3 x86_64，需要 Node.js 22.19 或更新版本及 npm。
+**DG 的安裝、Agent、背景服務、eBPF 採集與基準測試需要 Linux root 權限。** 在普通帳號下使用 `sudo ./agent.sh` 和 `sudo ./start.sh`。已登入 root 時省略 `sudo`。只在可信的專案副本執行，因為程式、依賴和本機設定會以 root 權限載入。
 
-需要 Bash、Node.js ≥ 22.19、npm、curl 及 util-linux 的 flock。腳本在專案根目錄執行，無需 Docker。建議一般使用者啟動監控，調度器試驗另在隔離 VM 執行。
+### 執行要求
 
-~~~sh
-git clone https://github.com/ghsc223311/DG_Ring0x0.git
-cd DG_Ring0x0
-./install.sh
-./start.sh
-./status.sh
-curl -fsS http://127.0.0.1:8788/api/status
-./restart.sh
-./stop.sh
+| 項目 | 要求 |
+| --- | --- |
+| 系統 | Linux x86_64，開發環境 openEuler 24.03 LTS SP3，亦可在 Ubuntu WSL2 驗證 |
+| JavaScript | root 的 PATH 內有 Linux Node.js 22.19 或以上及 npm |
+| 基本工具 | Bash、curl、util-linux（flock）、Python 3（v2 PID 控制） |
+| eBPF | Clang 的 BPF 後端、GCC、Make、Linux UAPI headers、libbpf 1.x 開發套件、libelf，核心須提供 BPF、BTF 和相應追蹤點 |
+| CPU 調度 | 按主機支援選擇 cgroup v1、v2 或 sched_ext。eBPF 採集不依賴 sched_ext |
+
+Ubuntu / WSL2 安裝編譯依賴
+
+~~~bash
+sudo apt update
+sudo apt install clang gcc make libbpf-dev libelf-dev linux-libc-dev curl util-linux python3
 ~~~
 
-安裝會以 npm ci 按鎖檔重建 node_modules 並檢查型別，保留現有 .env。重新安裝前先停止服務和互動 CLI。HTTP 只監聽本機。預設啟用背景調度，持續 CPU 爭用會觸發模型呼叫並可能短暫切換全機調度器。可用 `./start.sh --port 18888`，重啟沿用埠號。日誌在 `.dg-runtime/runtime.log`，下次啟動會替換。status 退出碼 0、1、3 分別代表正常、健康檢查失敗、未運行。
+openEuler 安裝編譯依賴
+
+~~~bash
+sudo dnf install clang gcc make libbpf-devel elfutils-libelf-devel kernel-headers curl util-linux python3
+~~~
+
+**先用 root 身分檢查 Node.js。** WSL 的一般帳號可能已透過 nvm 安裝 Node 22，sudo 卻仍使用系統的 Node 18。若下列檢查未通過，請先為 root 安裝符合版本的 Linux Node.js 和 npm，避免使用 Windows 的 npm。使用 root 自己的 nvm 時，先進入 `sudo -i`，執行 `nvm install 22 && nvm use 22`，再回到專案目錄執行腳本。
+
+~~~bash
+sudo node -v
+sudo npm -v
+sudo which node npm
+~~~
+
+### 首次安裝和啟動
+
+~~~bash
+git clone https://github.com/ghsc223311/DG_Ring0x0.git
+cd DG_Ring0x0
+sudo ./install.sh
+sudo ./start.sh
+sudo ./status.sh
+curl -fsS http://127.0.0.1:8788/api/status
+sudo ./agent.sh
+# 離開 CLI 後按需重啟或停止背景服務
+sudo ./restart.sh
+sudo ./stop.sh
+~~~
+
+安裝會自動編譯 `core/ebpf-collector`，支援自動選取帶版本號的 Clang。若已有專案設定，會保留 `.dg-model.env`。使用 PI 個人憑證時，root 和普通帳號的主目錄不同，請用 `sudo ./setting.sh` 確認目前的模型設定。不要將 API Key 貼到對話裡。
+
+安裝會以 npm ci 按鎖檔重建 node_modules 並檢查型別，保留現有 .env。重新安裝前先停止服務和互動 CLI。HTTP 只監聽本機。預設啟用背景調度，持續 CPU 爭用會觸發模型呼叫並可能短暫切換全機調度器。可用 `sudo ./start.sh --port 18888`，重啟沿用埠號。日誌在 `.dg-runtime/runtime.log`，下次啟動會替換。status 退出碼 0、1、3 分別代表正常、健康檢查失敗、未運行。
 
 ### 模型與 API 接口
 
-`./install.sh` 在互動終端提供設定選單，按 Enter 沿用現有設定。首次安裝從 `.env.example` 建立 `.env`，保留已有檔案。自動安裝可用 `./install.sh --skip-model`。隨時執行 `./setting.sh` 更換模型，不需重新安裝。
+`sudo ./install.sh` 在互動終端提供設定選單，按 Enter 沿用現有設定。首次安裝從 `.env.example` 建立 `.env`，保留已有檔案。自動安裝可用 `sudo ./install.sh --skip-model`。隨時執行 `sudo ./setting.sh` 更換模型，不需重新安裝。
 
 ~~~sh
-./setting.sh --show                  # 顯示目前模型，不顯示金鑰
-./setting.sh --providers             # PI 可用的供應商名稱
-./setting.sh --list anthropic         # 列出該供應商的模型 ID
-./setting.sh --use provider/model-id  # 替換成上面列出的完整名稱
-./setting.sh --custom https://example.com/v1 model-id
-./setting.sh --reset                 # 清除專案模型設定及專用金鑰，恢復 PI
+sudo ./setting.sh --show                  # 顯示目前模型，不顯示金鑰
+sudo ./setting.sh --providers             # PI 可用的供應商名稱
+sudo ./setting.sh --list anthropic         # 列出該供應商的模型 ID
+sudo ./setting.sh --use provider/model-id  # 替換成上面列出的完整名稱
+sudo ./setting.sh --custom https://example.com/v1 model-id
+sudo ./setting.sh --reset                 # 清除專案模型設定及專用金鑰，恢復 PI
 ~~~
 
 - PI 模型可隱藏輸入 API Key，留空則使用該供應商的 PI 憑證或環境變數。切換會替換上一次的專案專用金鑰。
 - 自訂接口使用 OpenAI Chat Completions，填 Base URL、模型 ID 和獨立金鑰。遠端限 HTTPS，本機可用 HTTP。模型須支援串流和工具呼叫。PI 供應商模板 `config/openai-compatible.json` 預設採用 32K 上下文及 4096 輸出上限，請先確認接口能力。請只使用可信接口，模型會收到診斷資料。
 - 設定保存在專案根目錄 `.dg-model.env`，權限 600，使用明文並由 Git 忽略。請勿分享。設定時只做本機檢查，不驗證遠端金鑰及額度。
-- 專案設定優先於 PI，適用於 CLI、背景服務和決策測試。已啟動的 CLI 請重新開啟。背景服務會在建立新 Agent 時讀取設定，建議等本輪結束再切換，並執行 `./restart.sh`。獨立的 `npm run pi` 仍由 PI 管理。
+- 專案設定優先於 PI，適用於 CLI、背景服務和決策測試。已啟動的 CLI 請重新開啟。背景服務會在建立新 Agent 時讀取設定，建議等本輪結束再切換，並執行 `sudo ./restart.sh`。獨立的 `npm run pi` 仍由 PI 管理。
 
 ### cgroup v2 CPU 工具
 
-`./agent.sh` 優先使用既有的 v1 CPU 掛載。主機只有統一階層（`/sys/fs/cgroup` 的檔案系統為 `cgroup2`）時，CPU Agent 載入 `skills/cgroup-v2-cpu/SKILL.md`。此模式不初始化 v1 管理根，也不使用 v1 配額或遷移工具。
+`sudo ./agent.sh` 優先使用既有的 v1 CPU 掛載。主機只有統一階層（`/sys/fs/cgroup` 的檔案系統為 `cgroup2`）時，CPU Agent 載入 `skills/cgroup-v2-cpu/SKILL.md`。此模式不初始化 v1 管理根，也不使用 v1 配額或遷移工具。
 
 | 工具 | 用途 |
 | --- | --- |
@@ -63,15 +98,7 @@ curl -fsS http://127.0.0.1:8788/api/status
 
 在 WSL 終端中，普通帳號的進程也可能位於 `/init.scope`。系統層和使用者委派區分屬不同分支，[核心要求遷移者有權寫入共同祖先的 cgroup.procs](https://docs.kernel.org/admin-guide/cgroup-v2.html#delegation-containment)。`canTrial=true` 只說明可以跑隔離短測。
 
-- **WSL 的 `/init.scope`**　使用普通帳號執行以下指令。首次使用時會透過 sudo 安裝 Python 3 工具至 `/usr/local/sbin/dg-cgroup-v2-pid`，由 root 持有，不修改 sudoers。版本不符時會提示安裝更新。每次操作都需經過 sudo 授權，勿用 sudo 啟動整個 Agent。
-- **已有手動委派**　若 PID 在 `DG_CGROUP_V2_ROOT` 內的子組且有遷入和遷回權限，直接執行 `./agent.sh`。持續限額要求原組為委派根的直接子組。指定委派時不會改走 sudo。
-- **唯讀或其他範圍**　`DG_CGROUP_V2_MODE=readonly`、其他帳號、root 進程、受保護 PID 和不符合條件的來源組只提供診斷。背景服務沒有此寫入工具。
-
-~~~bash
-./agent.sh --sudo
-~~~
-
-`--sudo` 只為專用工具取得授權，模型、Agent 和背景服務仍用普通帳號。也可分開執行 `./install.sh --install-pid-helper` 和 `./agent.sh`。不需要重啟背景服務。
+使用 `sudo ./agent.sh` 時，v2 工具會核對原本發起 sudo 的使用者身分（SUDO_UID），只接受該帳號的非 root 工作進程。WSL 的 `/init.scope` 由專案內的 Python 工具直接處理，無需另外安裝 sudo helper。PID 1、Agent、祖先及受保護進程仍禁止操作。直接登入 root 且沒有 SUDO_UID 時，v2 既有 PID 調整會拒絕執行，隔離短測和 eBPF 不受影響。設定 `DG_CGROUP_V2_ROOT` 時，目標必須在指定管理根下。
 
 要持續限制某個 PID，可以依次輸入以下要求。
 
@@ -87,14 +114,14 @@ curl -fsS http://127.0.0.1:8788/api/status
 
 #### 隔離短測
 
-**安裝時會驗證 v2 寫入權限。** 使用平常執行 CLI 的帳號跑 `./install.sh`。在只有 v2 的主機上，安裝會嘗試一次 50% 單核、權重 100 的一秒短測，不呼叫模型。已安裝者直接執行以下命令，無需停止背景服務、重裝依賴或重填金鑰。
+**安裝時會驗證 v2 寫入權限。** 以 root 執行 `sudo ./install.sh`。在只有 v2 的主機上，安裝會嘗試一次 50% 單核、權重 100 的一秒短測，不呼叫模型。已安裝者直接執行以下命令，無需停止背景服務、重裝依賴或重填金鑰。
 
 ~~~bash
-./install.sh --check-cgroup
-./agent.sh
+sudo ./install.sh --check-cgroup
+sudo ./agent.sh
 ~~~
 
-- **自動委派**　未指定管理根的普通帳號透過 `systemd-run --user` 建立短暫服務，需要使用者管理器支援 `DelegateSubgroup` 並能委派 CPU。適用於已啟用 systemd 的相容 WSL。根目錄 `/sys/fs/cgroup` 保持原有權限。每次探測或試驗都重新取得委派，請勿把臨時路徑存入 `.env`。
+- **root 模式**　未指定管理根時，若統一階層已啟用 CPU 控制器，工具會在獨立子組短測並清理，不修改父組配額。
 - **手動委派**　若已有管理員委派的子目錄，可在 `.env` 設定 `DG_CGROUP_V2_ROOT`。需啟用 `cpu`，並且有建立子組及從原位置遷入自建測試進程的權限。此路徑優先，失敗不會自動改用其他目錄。
 - **唯讀**　用 `DG_CGROUP_V2_MODE=readonly` 停用試驗。若使用者服務無法委派，安裝會提示原因，依賴仍可使用。`--check-cgroup` 在 v2 短測未通過時退出碼非零，v1 主機會明確跳過。背景診斷只讀取觀測根，無短測工具。
 
@@ -104,7 +131,7 @@ curl -fsS http://127.0.0.1:8788/api/status
 
 ### 背景調度
 
-**執行 `./start.sh` 後，Supervisor 可以在背景委派 CPU、Memory、Network、Security 四個 Agent，無需開啟互動 CLI。** 即使沒有 sched_ext，也會監測負載、觸發診斷並評估 cgroup。啟動前請用 `./setting.sh` 設定模型或沿用 PI 憑證。
+**執行 `sudo ./start.sh` 後，Supervisor 可以在背景委派 CPU、Memory、Network、Security 四個 Agent，無需開啟互動 CLI。** 即使沒有 sched_ext，也會監測負載、觸發診斷並評估 cgroup。啟動前請用 `sudo ./setting.sh` 設定模型或沿用 PI 憑證。
 
 | 後端 | 選用條件 | 試驗範圍 |
 | --- | --- | --- |
@@ -121,17 +148,17 @@ curl -fsS http://127.0.0.1:8788/api/status
 ~~~bash
 yes >/dev/null &
 worker=$!
-DG_AUTO_CPU_PID="$worker" DG_AUTO_CPU_PERCENT=40 ./restart.sh
-tail -f .dg-runtime/runtime.log
+sudo DG_AUTO_CPU_PID="$worker" DG_AUTO_CPU_PERCENT=40 ./restart.sh
+sudo tail -f .dg-runtime/runtime.log
 # 觀察 auto_finished 後用 Ctrl+C 退出 tail，再清理本次工作
 kill "$worker"
 ~~~
 
 上限為單核 1–100%，預設 50%。每次僅試行 5 秒，核對用量及原組是否恢復。配額達標只代表限額生效。單進程熱點不觸發全機 SCX 切換。新子進程會繼承組別，避免選用持續派生子進程的服務。
 
-v1 先用 `npm run cgroup:policy -- root list` 查看管理根。v2 可指定已有 CPU 委派的 `DG_CGROUP_V2_ROOT`。WSL 一般終端的 `/init.scope` 另需已安裝 PID 工具和該次操作的非互動 sudo 權限。後台不索取密碼或修改 sudoers。若沒有權限，使用委派區內的工作進程，或透過互動 CLI 確認。隔離短測的 `canTrial` 不代表有權搬移其他 PID。
+v1 先用 `npm run cgroup:policy -- root list` 查看管理根。v2 可指定已有 CPU 委派的 `DG_CGROUP_V2_ROOT`。WSL 一般終端的 `/init.scope` 需由原使用者透過 sudo 啟動服務，後台沿用啟動時的 SUDO_UID。若沒有權限，使用委派區內的工作進程，或透過互動 CLI 確認。隔離短測的 `canTrial` 不代表有權搬移其他 PID。
 
-設定 `DG_AUTO=0` 可只監控。舊設定 `DG_AUTO_SCX=0` 也保留只監控行為。若要只停用 SCX，請同時設 `DG_AUTO=1` 和 `DG_AUTO_SCX=0`，再執行 `./restart.sh`。
+設定 `DG_AUTO=0` 可只監控。舊設定 `DG_AUTO_SCX=0` 也保留只監控行為。若要只停用 SCX，請同時設 `DG_AUTO=1` 和 `DG_AUTO_SCX=0`，再執行 `sudo ./restart.sh`。
 
 #### 觸發、驗證與回滾
 
@@ -153,7 +180,7 @@ Runtime 每秒讀取一次 `/proc`，以 PID 和啟動時間辨識進程。`late
 #### 查看目前狀態
 
 ~~~sh
-./status.sh
+sudo ./status.sh
 curl -fsS http://127.0.0.1:8788/api/status
 cat /sys/kernel/sched_ext/state
 grep '"event":"auto_' .dg-runtime/runtime.log | tail -n 15
@@ -180,8 +207,8 @@ grep '"event":"auto_' .dg-runtime/runtime.log | tail -n 15
 模型設定見上方「模型與 API 接口」。互動模式沿用原 cgroup 初始化，需要對應權限。一次性任務會讓四個專家進行唯讀診斷，會使用模型額度。詳見 [Runtime](cmd/runtime/README.md)。
 
 ~~~sh
-./agent.sh "分析 CPU、記憶體、網路和安全設定"
-./agent.sh
+sudo ./agent.sh "分析 CPU、記憶體、網路和安全設定"
+sudo ./agent.sh
 ~~~
 
 ## 按需啟用唯讀 eBPF 診斷
@@ -189,31 +216,34 @@ grep '"event":"auto_' .dg-runtime/runtime.log | tail -n 15
 在支援 BTF 的 Linux x86-64 上安裝編譯工具及 libbpf 開發套件，於專案根目錄執行
 
 ```bash
-npm run ebpf:build
-npm run ebpf:test
-sudo -v
-node tests/ebpf-live.mjs --sudo
+sudo ./install.sh --build-ebpf
+sudo npm run ebpf:test
+sudo node tests/ebpf-live.mjs
 ```
 
-配置好模型後，可在有探針掛載權限的環境執行 `./agent.sh --ebpf "採樣 3 秒，分析 PID 3782 的 CPU 競爭和慢系統呼叫"`。請換成仍在執行的 PID。此選項只在單次任務中給 CPU Agent 增加唯讀工具。資料不完整時檢查 `tool_result` 的狀態碼與限制，程序會以 2 結束。普通四 Agent 任務與自動調度保持原有工具集。互動模式可直接詢問 CPU Agent 使用 eBPF。
+- `NOT_BUILT` 表示採集器不存在。執行 `sudo ./install.sh --build-ebpf` 單獨編譯，不重裝 npm 套件或更改模型設定。
+- `Operation not permitted` 表示核心拒絕載入探針。確認有效 UID 是 0，再檢查核心和容器權限。僅加 sudo 無法補上缺失的採集器。
+- WSL2 可使用 eBPF。若核心未啟用 `CONFIG_SCHED_CLASS_EXT`，仍能採集系統指標和使用 cgroup v2。
+
+配置好模型後，可在有探針掛載權限的環境執行 `sudo ./agent.sh --ebpf "採樣 3 秒，分析 PID 3782 的 CPU 競爭和慢系統呼叫"`。請換成仍在執行的 PID。此選項只在單次任務中給 CPU Agent 增加唯讀工具。資料不完整時檢查 `tool_result` 的狀態碼與限制，程序會以 2 結束。普通四 Agent 任務與自動調度保持原有工具集。互動模式可直接詢問 CPU Agent 使用 eBPF。
 
 ## 多 Agent 調度決策對照
 
 在隔離 VM 配好 PI 模型後，可直接執行下列任一命令。下例會多次短暫切換全機調度器並呼叫模型。
 
 ~~~sh
-./decision.sh          # 自動偵測 scx_rusty，預設 6 輪
-./decision.sh 3        # 自動偵測，執行 3 輪
-./decision.sh --help   # 查看用法
+sudo ./decision.sh          # 自動偵測 scx_rusty，預設 6 輪
+sudo ./decision.sh 3        # 自動偵測，執行 3 輪
+sudo ./decision.sh --help   # 查看用法
 # 手動指定範例
-./decision.sh /root/.cargo/bin/scx_rusty rusty_1.1.5_x86_64_unknown_linux_gnu 6
+sudo ./decision.sh /root/.cargo/bin/scx_rusty rusty_1.1.5_x86_64_unknown_linux_gnu 6
 ~~~
 
 [決策測試集與判讀方式](bench/DECISION.md)涵蓋匿名試跑、四個專家委派、Supervisor 決策、三臂交叉比較與退回預設策略。報告位於 `.dg-runtime/decision-*/`。
 
 ## 可重現負載測試
 
-`./test.sh` 執行型別與回歸測試。`./benchmark.sh` 在現有調度器下各執行一次短負載，不啟用 SCX，也不呼叫模型。
+`./test.sh` 執行型別與回歸測試。`sudo ./benchmark.sh` 在現有調度器下各執行一次短負載，不啟用 SCX，也不呼叫模型。
 
 | 場景 | 固定工作量 | 觀察重點 |
 | --- | --- | --- |
@@ -224,11 +254,11 @@ node tests/ebpf-live.mjs --sudo
 ### 自動偵測與 cgroup 對照
 
 ~~~bash
-./benchmark.sh --all          # 基線一次，再跑本機可用的 cgroup 及 SCX 對照
-./benchmark.sh --cgroup-v1    # CPU 配額、cpu.shares
-./benchmark.sh --cgroup-v2    # CPU 配額、cpu.weight
-./benchmark.sh --scx          # 自動搜尋 scx_rusty
-./benchmark.sh --all 1        # 快測，每組一輪
+sudo ./benchmark.sh --all          # 基線一次，再跑本機可用的 cgroup 及 SCX 對照
+sudo ./benchmark.sh --cgroup-v1    # CPU 配額、cpu.shares
+sudo ./benchmark.sh --cgroup-v2    # CPU 配額、cpu.weight
+sudo ./benchmark.sh --scx          # 自動搜尋 scx_rusty
+sudo ./benchmark.sh --all 1        # 快測，每組一輪
 ~~~
 
 新選項預設每組兩輪，接受 1 至 30 輪。`--all` 和 `--scx` 會短暫切換全機調度器，只在隔離測試機執行。自動模式使用環境變數 `SCX_BINARY` 或搜尋 Cargo、常用安裝目錄與 PATH。執行前確認二進位檔可信。全程不呼叫模型。
@@ -243,7 +273,7 @@ node tests/ebpf-live.mjs --sudo
 在隔離 VM 上對照預設調度器與可信的 SCX 執行檔。需先確認 sched_ext 已停用、權限足夠、支援 switch_all，並以實際核心登記的 ops 名稱替換第二個參數。下例使用本機測過的版本。
 
 ~~~sh
-./benchmark.sh /root/.cargo/bin/scx_rusty rusty_1.1.5_x86_64_unknown_linux_gnu 4
+sudo ./benchmark.sh /root/.cargo/bin/scx_rusty rusty_1.1.5_x86_64_unknown_linux_gnu 4
 ~~~
 
 每組交替先後順序，失敗中止。輸出在每次獨立的 `.dg-runtime/bench-*/`，包含環境、每輪 Markdown、原始日誌和 summary.md。總耗時含 Node 啟動，計時器等待含 2 ms 目標時間及事件迴圈開銷。正式比較應固定 VM 核數、背景負載及版本，增加輪數並檢查離群值。這是固定調度器對照，未評估 Agent 自主選擇策略。

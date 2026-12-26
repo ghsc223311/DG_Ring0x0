@@ -224,7 +224,7 @@ test("delegated v2 trial verifies the real worker and restores the private subtr
     const location = await readFile("/proc/self/cgroup", "utf8");
     const control = await readFile("/sys/fs/cgroup/cgroup.subtree_control", "utf8");
     const probe = await invoke("detect_cgroup_v2");
-    assert.equal(probe.mode, "systemd-user");
+    assert.equal(probe.mode, process.geteuid?.() === 0 ? "root" : "systemd-user");
     assert.equal(probe.canTrial, true, probe.reason);
     assert.equal(probe.writable, true);
     const r = await invoke("trial_cgroup_v2_cpu", { percent: 50, weight: 123 });
@@ -269,7 +269,6 @@ test("v2 PID quota affects only the existing worker after approval, then restore
     let approve = false, prompts = 0;
     const agent = await v2CpuConfig(async offer => {
         assert.equal(offer.pid, pid);
-        assert.equal(offer.sudo, false);
         prompts++;
         return approve;
     });

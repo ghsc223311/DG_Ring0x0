@@ -1,7 +1,7 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { constants } from "node:fs";
-import { access, readFile, readdir, realpath, stat } from "node:fs/promises";
+import { access, readFile, readdir } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { join } from "node:path";
@@ -15,11 +15,14 @@ import { policyCheck } from "../policy/guard.js";
 
 const run = promisify(execFile);
 const helper = fileURLToPath(new URL("../../scripts/cgroup-v2-pid.py", import.meta.url));
-const installed = "/usr/local/sbin/dg-cgroup-v2-pid";
+// Under sudo the workload belongs to the invoking account. Never target PID 1 or root services.
+export function workloadUid() {
+    return process.geteuid?.() === 0 ? Number(process.env.SUDO_UID || 0) : process.getuid?.();
+}
 const pidSchema = Type.Integer({ minimum: 1, maximum: 2147483647 });
 export type ConfirmLimit = (offer: {
     mode: "trial" | "hold" | "release"; weight: number;
-    pid: number; name: string; percent: number; seconds: number; sudo: boolean; cpuPct: number;
+    pid: number; name: string; percent: number; seconds: number; cpuPct: number;
 }) => Promise<boolean>;
 
 async function identify(pid: number) {
@@ -42,17 +45,6 @@ function unchanged(a: Pick<Target, "startTicks" | "uid" | "name" | "path">, b: T
         throw Error("PID 身分或歸屬已改變，請重新採樣");
 }
 
-export async function pidHelperReady() {
-    try {
-        const file = await stat(installed);
-        return file.isFile() && file.uid === 0 && !(file.mode & 0o022) && !!(file.mode & 0o001)
-            && await realpath(installed) === installed && (await readFile(installed)).equals(await readFile(helper));
-    } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
-        throw e;
-    }
-}
-
 function managed(target: Target) {
     const prefix = "dg-limit-" + [target.uid, target.pid, target.startTicks, ""].join("-");
     const group = join(mount, target.path);
@@ -64,7 +56,7 @@ async function permission(target: Target) {
     const { pid, uid, path } = target;
     const deny = (reason: string) => ({ mode: "blocked" as const, reason });
     if ((process.env.DG_CGROUP_V2_MODE || "auto") !== "auto") return deny("唯讀模式");
-    if (pid === 1 || pid === process.pid || pid === process.ppid || path.endsWith(".service/init.scope") || uid === 0 || uid !== process.getuid?.())
+    if (pid === 1 || pid === process.pid || pid === process.ppid || path.endsWith(".service/init.scope") || uid === 0 || uid !== workloadUid())
         return deny("只允許自己的非 root 工作進程，禁止 PID 1、Agent 和父進程");
     const config = await readCgroupConfiguration();
     const registered = await readAgentProtection();
@@ -81,11 +73,11 @@ async function permission(target: Target) {
         }
         return { mode: "delegated" as const };
     }
-    if (managed(target)) return await pidHelperReady() ? { mode: "sudo" as const } : deny("請先執行 ./install.sh --install-pid-helper");
+    if (process.geteuid?.() !== 0) return deny("請使用 sudo ./agent.sh");
+    if (managed(target)) return { mode: "root" as const };
     if (path !== "/init.scope") return deny("只支援 /init.scope 或 DG_CGROUP_V2_ROOT 內的工作進程");
     if (!(await read(join(mount, path), "cpu.max")).startsWith("max ")) return deny("原組已有限額");
-    if (!await pidHelperReady()) return deny("請先執行 ./install.sh --install-pid-helper");
-    return { mode: "sudo" as const };
+    return { mode: "root" as const };
 }
 
 export async function samplePid(pid: number, signal?: AbortSignal) {
@@ -131,7 +123,7 @@ export const listLimitsV2 = defineTool({
         const { root } = await inspectRoot(process.env.DG_CGROUP_V2_ROOT || mount);
         const groups = [];
         for (const name of await readdir(root)) {
-            if (!name.startsWith("dg-limit-" + process.getuid?.() + "-") ||
+            if (!name.startsWith("dg-limit-" + workloadUid() + "-") ||
                 !/^dg-limit-\d+-\d+-\d+-\d+$/.test(name)) continue;
             const dir = join(root, name);
             try {
@@ -145,15 +137,6 @@ export const listLimitsV2 = defineTool({
         return reply({ root, groups });
     }
 });
-
-export async function unattendedTrialAllowed(pid: number, start: string, percent: number, seconds: number) {
-    // Check only the exact bounded operation. Never authenticate or open a terminal here.
-    try {
-        await run("/usr/bin/sudo", ["-n", "-l", "--", installed, String(pid), start, String(percent),
-            String(seconds), "trial", "100"], { timeout: 2000 });
-        return true;
-    } catch { return false; }
-}
 
 export function limitPidV2(confirm?: ConfirmLimit, backgroundOrigin?: string) {
     return defineTool({
@@ -188,8 +171,7 @@ export function limitPidV2(confirm?: ConfirmLimit, backgroundOrigin?: string) {
             if (limit.mode === "blocked") return reply({ applied: false, reason: limit.reason });
             if (sample.managedLimit !== (mode === "release"))
                 throw Error(sample.managedLimit ? "已有持續配額，請先解除" : "目標沒有 DG 持續配額");
-            const sudo = limit.mode === "sudo";
-            if (!await confirm({ mode, weight, pid, name: sample.name, percent, seconds, sudo, cpuPct: sample.cpuPct }))
+            if (!await confirm({ mode, weight, pid, name: sample.name, percent, seconds, cpuPct: sample.cpuPct }))
                 return reply({ applied: false, reason: "未確認或已取消，請勿重試" });
             const lock = await acquireCpuOperationLock();
             try {
@@ -198,10 +180,7 @@ export function limitPidV2(confirm?: ConfirmLimit, backgroundOrigin?: string) {
                 if ((await permission(now)).mode !== limit.mode) throw Error("權限或政策已改變");
                 signal?.throwIfAborted();
                 const args = [pid, expectedStartTicks, percent, seconds, mode, weight].map(String);
-                // sudo reads its password from the controlling terminal, never from the model.
-                const pending = sudo
-                    ? run("/usr/bin/sudo", [...(background ? ["-n"] : []), "--", installed, ...args])
-                    : run("/usr/bin/python3", ["-IS", helper, ...args]);
+                const pending = run("/usr/bin/python3", ["-IS", helper, ...args]);
                 const cancel = () => { pending.child.kill("SIGTERM"); };
                 signal?.addEventListener("abort", cancel, { once: true });
                 try {

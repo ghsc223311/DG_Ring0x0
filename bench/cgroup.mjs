@@ -35,7 +35,7 @@ async function main() {
         const state = await inspectV2(true, stop.signal);
         if (!state.mounted) return skip("沒有 v2 統一掛載");
         if (!state.canTrial) return skip(state.reason || "未取得 v2 CPU 委派");
-        if (state.mode === "manual") root = state.root;
+        if (state.mode === "manual" || state.mode === "root") root = state.root;
     }
     if (root) {
         try { await access(root, constants.W_OK | constants.X_OK); }

@@ -1,20 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
+source scripts/require-root.sh
 
 check_cgroup() {
     node --env-file-if-exists=.env --import tsx scripts/check-cgroup.ts
 }
 
 case "${1:-}" in
-    --help|-h) echo '用法  ./install.sh [--configure | --skip-model | --check-cgroup | --install-pid-helper]'; exit ;;
-    --check-cgroup) check_cgroup; exit ;;
-    --install-pid-helper)
-        [[ $(stat -fc %T /sys/fs/cgroup) == cgroup2fs && -x /usr/bin/python3 ]] ||
-            { echo '需要 cgroup v2 和 /usr/bin/python3' >&2; exit 1; }
-        echo '安裝單一 PID 配額工具到 /usr/local/sbin。每次需要系統授權，不修改 sudoers。'
-        exec /usr/bin/sudo -- /usr/bin/install -o root -g root -m 0755 -- scripts/cgroup-v2-pid.py /usr/local/sbin/dg-cgroup-v2-pid
-        ;;
+    --help|-h) echo '用法  ./install.sh [--configure | --skip-model | --check-cgroup | --build-ebpf]'; exit ;;
+    --build-ebpf) exec bash scripts/build-ebpf.sh ;;
+    --check-cgroup) check_runtime_node; check_cgroup; exit ;;
     --configure|--skip-model|"") ;;
     *) echo '請使用 ./install.sh --help' >&2; exit 2 ;;
 esac

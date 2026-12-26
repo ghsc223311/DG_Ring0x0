@@ -1,3 +1,4 @@
+import "../src/core/requireRoot.js";
 import { readFile } from "node:fs/promises";
 import { inspectV2, unifiedMount } from "../src/tools/cgroupV2.js";
 /** 新的啟動 preload：先完成管理根初始化，再登記 Agent PID。 */

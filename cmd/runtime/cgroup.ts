@@ -8,7 +8,7 @@ import { listManagedRoot, parseCpuMounts } from "../../src/policy/cgroup-root.js
 import { readAgentProtection, readCgroupConfiguration } from "../../src/policy/cgroup-policy.js";
 import { unifiedMount, mount, read } from "../../src/core/cgroupV2Trial.js";
 import { attachProcess, createCgroup, restoreCgroupPolicy, setCpuQuota } from "../../src/tools/cgroup.js";
-import { limitPidV2, samplePid, unattendedTrialAllowed } from "../../src/tools/cgroupV2Pid.js";
+import { limitPidV2, samplePid, workloadUid } from "../../src/tools/cgroupV2Pid.js";
 import { parseStat } from "./workload.js";
 import { execFileSync } from "node:child_process";
 
@@ -56,14 +56,13 @@ export async function detectGroups() {
             : groups.match(/^0::(\/.*)$/m)?.[1];
         if (!origin || (!bound && origin !== managed)) return;
         const status = await read(dir, "status");
-        if (Number(status.match(/^Uid:\s+(\d+)/m)?.[1]) !== process.getuid?.() ||
+        if (Number(status.match(/^Uid:\s+(\d+)/m)?.[1]) !== (v1 ? process.getuid?.() : workloadUid()) ||
             (await identity(target)).id !== id || (await readCgroupConfiguration()).blockedPids.includes(target) ||
             (await readAgentProtection()).protectedIdentities.some(p => p.pid === target)) return;
         if (!v1) {
             const sample = await samplePid(target);
             if (sample.startTicks !== start || sample.path !== origin || sample.managedLimit ||
-                sample.limit.mode === "blocked" || (sample.limit.mode === "sudo" &&
-                    !await unattendedTrialAllowed(target, start, percent, duration))) return;
+                sample.limit.mode === "blocked") return;
         }
         return { id, pid: target, start, origin, percent, backend };
     }

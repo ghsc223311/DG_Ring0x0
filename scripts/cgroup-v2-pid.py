@@ -67,8 +67,8 @@ def main():
         parent = int(read(Path(f"/proc/{parent}/stat")).rsplit(")", 1)[1].split()[1])
 
     # The privileged mode has exactly one allowed origin, never a user-supplied path.
-    privileged = os.geteuid() == 0
-    uid = int(os.environ["SUDO_UID"]) if privileged else os.getuid()
+    privileged = os.geteuid() == 0 and not os.environ.get("DG_CGROUP_V2_ROOT")
+    uid = int(os.environ.get("SUDO_UID", "0")) if os.geteuid() == 0 else os.getuid()
     check(uid > 0, "only non-root workloads are supported")
     origin, _ = inspect(pid, start, uid)
     root = MOUNT if privileged else Path(os.environ["DG_CGROUP_V2_ROOT"]).resolve(strict=True)

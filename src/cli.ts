@@ -1,3 +1,4 @@
+import "./core/requireRoot.js";
 import "dotenv/config";
 
 import { createInterface } from "node:readline/promises";
@@ -16,7 +17,7 @@ async function main() {
     `);
 
     let offered = false;
-    const supervisor = await createSupervisor(async ({ mode, weight, pid, name, percent, seconds, sudo, cpuPct }) => {
+    const supervisor = await createSupervisor(async ({ mode, weight, pid, name, percent, seconds, cpuPct }) => {
         if (offered || !stdin.isTTY || !stdout.isTTY) return false;
         offered = true;
         console.log("\n[CPU] PID", pid, JSON.stringify(name), "目前單核用量", cpuPct + "%");
@@ -25,7 +26,6 @@ async function main() {
             console.log("單核配額 " + percent + "%，權重 " + weight + "。新子進程會繼承限制。");
             console.log(mode === "hold" ? "持續生效，關閉 CLI 後仍保留，須另行解除。" : seconds + " 秒後移回原組。");
         }
-        if (sudo) console.log("確認後由 sudo 執行已安裝的 PID 工具。");
         const answer = await rl.question("輸入 " + pid + " 確認，直接 Enter 取消 > ");
         if (answer.trim() !== String(pid)) return false;
         // Release the terminal while sudo owns it. No password goes through readline or the model.

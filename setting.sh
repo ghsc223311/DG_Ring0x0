@@ -2,6 +2,8 @@
 set -euo pipefail
 set +x
 cd -- "$(dirname -- "$0")"
+source scripts/require-root.sh
+check_runtime_node
 umask 077
 model_settings() {
     node --env-file-if-exists=.env --import tsx scripts/model-settings.ts "$@"

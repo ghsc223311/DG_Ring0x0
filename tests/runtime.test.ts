@@ -85,3 +85,32 @@ test("automatic CPU backend selection survives missing sched_ext and rejects par
         }
     }
 });
+
+test("runtime shell and Node entry points reject a non-root UID before startup",
+    { skip: process.platform !== "linux" || process.geteuid?.() !== 0 }, async t => {
+    const fs = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { spawnSync } = await import("node:child_process");
+    const dir = await fs.mkdtemp(join(tmpdir(), "dg-uid-"));
+    t.after(() => fs.rm(dir, { recursive: true, force: true }));
+    await fs.chmod(dir, 0o755);
+    await fs.mkdir(join(dir, "scripts"));
+    for (const file of ["agent.sh", "start.sh", "scripts/service.sh", "scripts/require-root.sh"]) {
+        await fs.copyFile(file, join(dir, file));
+        await fs.chmod(join(dir, file), 0o755);
+    }
+    for (const name of ["agent", "start"]) {
+        const result = spawnSync("/bin/bash", ["./" + name + ".sh"], {
+            uid: 65534, gid: 65534, cwd: dir, encoding: "utf8", timeout: 5000
+        });
+        assert.equal(result.status, 1);
+        assert.ok(result.stderr.includes("sudo ./" + name + ".sh"), result.stderr);
+    }
+    await assert.rejects(fs.stat(join(dir, ".dg-runtime")), { code: "ENOENT" });
+    const source = await fs.readFile("src/core/requireRoot.ts", "utf8");
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e",
+        "process.geteuid = () => 1000;\n" + source], { encoding: "utf8" });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /root/);
+});

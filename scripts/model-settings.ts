@@ -1,3 +1,4 @@
+import "../src/core/requireRoot.js";
 import { ModelRegistry, ModelRuntime, createAgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
 import { readFileSync, renameSync, writeFileSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";

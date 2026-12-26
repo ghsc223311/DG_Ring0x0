@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
+source scripts/require-root.sh
 umask 077
 dir=.dg-runtime
 state=$dir/service.pid
@@ -22,9 +23,7 @@ exec 9>"$dir/lock"
 flock -w 10 9 || die "Another lifecycle command is running"
 
 check_node() {
-    command -v node >/dev/null && node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>22 || a===22 && b>=19 ? 0:1)' ||
-        die "Node.js >=22.19 required. With nvm: nvm install 22 && nvm use 22"
-    command -v npm >/dev/null || die "npm required"
+    check_runtime_node
     command -v curl >/dev/null || die "curl required"
 }
 
@@ -87,6 +86,8 @@ case "$action" in
     install)
         check_node
         if active; then die "Stop this instance before installing dependencies"; fi
+        command -v npm >/dev/null || die "npm required for installation"
+        bash scripts/build-ebpf.sh
         npm ci --prefer-offline --no-audit --no-fund --include=dev 9>&-
         npm run typecheck
         if [[ ! -e .env ]]; then
