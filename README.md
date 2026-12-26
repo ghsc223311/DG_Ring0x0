@@ -104,9 +104,34 @@ curl -fsS http://127.0.0.1:8788/api/status
 
 ### 背景調度
 
-**執行 `./start.sh` 就能啟動背景監控與自動調度，無需另開 `./agent.sh`。** Runtime 常駐採樣，必要時才透過 Linux 核心的 `sched_ext` 框架載入 `scx_rusty` 調度器。平時看到 `auto.phase` 為 `watching`、核心狀態為 `disabled`，表示服務正在監控，主機使用預設調度器。
+**執行 `./start.sh` 後，Supervisor 可以在背景委派 CPU、Memory、Network、Security 四個 Agent，無需開啟互動 CLI。** 即使沒有 sched_ext，也會監測負載、觸發診斷並評估 cgroup。啟動前請用 `./setting.sh` 設定模型或沿用 PI 憑證。
 
-啟動前請用 `./setting.sh` 設定模型或沿用 PI 憑證。自動調度需要核心支援 `sched_ext` 和全量切換，服務帳號須有載入調度器的權限。Runtime 會搜尋 `scx_rusty`，也可在 `.env` 用 `SCX_BINARY` 指定其絕對路徑。若只需要監控，設定 `DG_AUTO_SCX=0` 後執行 `./restart.sh`。
+| 後端 | 選用條件 | 試驗範圍 |
+| --- | --- | --- |
+| `sched_ext` | 主機持續爭用或同核爭用，核心介面可用、無其他調度器、具備載入權限且找到 Rusty | 短暫切換全機調度器。可用 `SCX_BINARY` 指定 Rusty 路徑 |
+| `cgroup_v1` | v1 CPU 掛載且已登記可寫管理根 | 只對符合條件的進程試行配額，依快照恢復 |
+| `cgroup_v2` | 統一階層、有權移入與移回目標 | 只對符合條件的進程試行配額，讀回成員及上限後移回並清理 |
+
+先看 `auto.backends` 確認偵測到的後端，再看日誌 `auto_candidates` 了解此次授權及負載符合哪些條件。Supervisor 可以選擇維持現況。缺少專家報告、選項格式不符、目標改變或操作鎖忙碌時跳過變更。沒有候選時只做診斷。
+
+#### 背景進程限額
+
+未指定 PID 時，只考慮管理根下 `dg-auto` 子組內的同帳號進程。也可在啟動時指定一個已有進程，Runtime 會綁定其啟動時間。請勿將臨時 PID 長期寫進 `.env`。以下示例僅用於隔離測試機。
+
+~~~bash
+yes >/dev/null &
+worker=$!
+DG_AUTO_CPU_PID="$worker" DG_AUTO_CPU_PERCENT=40 ./restart.sh
+tail -f .dg-runtime/runtime.log
+# 觀察 auto_finished 後用 Ctrl+C 退出 tail，再清理本次工作
+kill "$worker"
+~~~
+
+上限為單核 1–100%，預設 50%。每次僅試行 5 秒，核對用量及原組是否恢復。配額達標只代表限額生效。單進程熱點不觸發全機 SCX 切換。新子進程會繼承組別，避免選用持續派生子進程的服務。
+
+v1 先用 `npm run cgroup:policy -- root list` 查看管理根。v2 可指定已有 CPU 委派的 `DG_CGROUP_V2_ROOT`。WSL 一般終端的 `/init.scope` 另需已安裝 PID 工具和該次操作的非互動 sudo 權限。後台不索取密碼或修改 sudoers。若沒有權限，使用委派區內的工作進程，或透過互動 CLI 確認。隔離短測的 `canTrial` 不代表有權搬移其他 PID。
+
+設定 `DG_AUTO=0` 可只監控。舊設定 `DG_AUTO_SCX=0` 也保留只監控行為。若要只停用 SCX，請同時設 `DG_AUTO=1` 和 `DG_AUTO_SCX=0`，再執行 `./restart.sh`。
 
 #### 觸發、驗證與回滾
 
@@ -116,8 +141,10 @@ Runtime 每秒讀取一次 `/proc`，以 PID 和啟動時間辨識進程。`late
 | --- | --- | --- |
 | `host` | 全機 CPU 忙碌率 ≥ 85%，可執行任務數超過邏輯核心數 | 持續 20 次後請多 Agent 評估試驗 |
 | `pinned` | 至少兩個可執行的單執行緒進程只允許在同一核心運行，合計佔用 ≥ 85% 單核 | 即使整機仍有空閒核心，持續 20 次後也會評估。保留原 CPU 親和性 |
-| `hot` | 未達上述爭用條件，但有進程連續 20 次佔用 ≥ 80% 單核 | 記錄 `process_hot`，可觸發一次多 Agent 唯讀診斷，結果見 `auto.lastDiagnosis` |
+| `hot` | 未達上述爭用條件，但有進程連續 20 次佔用 ≥ 80% 單核 | 記錄 `process_hot`，觸發多 Agent 診斷，有授權時可以試行進程配額 |
 | `normal` | 其餘狀況 | 繼續採樣 |
+
+以下為 sched_ext 的驗證流程。
 
 1. **選擇策略。** `host` 和 `pinned` 都要求 I/O 等待率 < 10%。Supervisor 委派 CPU、Memory、Network、Security 四位專家。報告齊全後，可保留預設調度器或從 `rusty`（原始參數）、`throughput`（同一個 Rusty 的過載時間片設為 5 ms，需版本支援）選擇一至兩組有順序的試驗。SCX 影響全機。Runtime 取得操作鎖，重新核對負載、目標進程、核心狀態與啟用序號後才會執行。
 2. **驗證效果。** 用切換前 5 次採樣作基線，跳過切換中的一筆。同一批進程的基線寫入量達 1 MiB/s 時比較 `wchar` 每秒速率（含 `/dev/null`），其他情況比較組內最低進程 CPU 份額，作為公平性參考。這些數值不能直接代表應用吞吐或請求延遲。每 5 個新樣本算一輪，最多三輪。有兩輪改善至少 5% 才暫時保留。兩輪未達標則卸載，記為 `no_workload_gain`。
@@ -144,7 +171,7 @@ grep '"event":"auto_' .dg-runtime/runtime.log | tail -n 15
 | `holding` | 兩輪驗證通過，暫時保留 SCX 並持續監測 |
 | `recovery_failed` | 無法確認已回復預設，暫停自動調度，請檢查核心狀態和日誌 |
 
-若 `auto` 為 `null`，請檢查 `DG_AUTO_SCX` 設定和日誌中的 `auto_unavailable`。日誌中的 `auto_choice` 記錄模型建議，`auto_active` 表示核心已啟用 SCX。`auto_verified` 的 `metric` 是本次比較指標，`ratio` 是相對基線的倍數，1.05 表示提升 5%。`auto_retained` 表示已達保留條件。`auto_finished` 的 `restored: true` 表示核心已回到預設調度器。
+若 `auto` 為 `null`，請檢查 `DG_AUTO` 和 `DG_AUTO_SCX` 設定。單一後端失敗可查看 `backend_unavailable`。日誌中的 `auto_choice` 記錄模型建議，`auto_active` 表示核心已啟用 SCX。`auto_verified` 的 `metric` 是本次比較指標，`ratio` 是相對基線的倍數，1.05 表示提升 5%。`auto_retained` 表示已達保留條件。`auto_finished` 的 `restored: true` 表示該次 SCX 或進程配額試驗已回復。
 
 例如單個 `yes > /dev/null` 可以觸發熱點診斷。兩個 `yes` 都用 `taskset` 綁在同一顆可用核心，則可以觀察 `pinned`。只在隔離 VM 測試，模型分析期間仍會繼續採樣，若目標進程退出或負載改變，會取消過期分析，新的爭用可重新累積 20 次採樣。等待模型最長 180 秒，超時會放棄本次操作。啟用模型時，會將目標 PID、執行緒數、CPU 用量、單核綁定、寫入速率等診斷資料傳給所選模型。
 

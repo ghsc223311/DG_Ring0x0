@@ -725,11 +725,13 @@ export const listCgroupProcesses = defineTool({
 
 export const attachProcess = defineTool({
     name: "attach_process", label: "移入 CPU 控制組", description: "先查詢 startTicks，再核對 PID blocklist 與進程身份並保存原歸屬；不需 PID allowlist，只接受進程 leader PID",
-    parameters: Type.Object({ ...MutationParams, pid: Pid, expectedStartTicks: StartTicks }, { additionalProperties: false }),
+    parameters: Type.Object({ ...MutationParams, pid: Pid, expectedStartTicks: StartTicks, expectedOrigin: Type.Optional(Type.String()) }, { additionalProperties: false }),
     execute: async (_id, params, signal) => invoke("attach_process", async () => {
         const ctx = await context(), dir = await groupDirectory(ctx, params.group);
         const info = await transferable(ctx, params.pid), originMembership = await uniformMembership(params.pid);
         if (!/^\d+$/.test(params.expectedStartTicks ?? "") || info.startTicks !== params.expectedStartTicks) fail("PROCESS_CHANGED", "PID 身份與查詢時不一致；請重新確認目標，不能沿用舊 PID");
+        if (params.expectedOrigin !== undefined && params.expectedOrigin !== originMembership)
+            fail("MEMBERSHIP_CONFLICT", "進程已離開授權時的 CPU 組");
         const targetMembership = hierarchyPath(ctx, dir.path);
         if (originMembership === targetMembership) {
             if (params.snapshotId) await journal(ctx, params.group, params.snapshotId);

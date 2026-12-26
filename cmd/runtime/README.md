@@ -7,7 +7,7 @@ curl -s http://127.0.0.1:8788/api/health
 curl -s http://127.0.0.1:8788/api/status
 ~~~
 
-每秒重新讀取主機 CPU、I/O 等待、平均負載、記憶體、PSI 和 sched_ext 狀態。第一筆 CPU 尚無時間差，缺失的 PSI 也以 null 表示。採樣失敗時 health 回傳 503，status 保留最後成功時間和資料。trialPlan 沿用 CPU 後端選擇器，由操作者另行執行試驗。直接執行 npm run runtime 提供唯讀監控。專案的 ./start.sh 會加上 --auto 啟用背景調度，詳見根目錄 README。
+每秒重新讀取主機 CPU、I/O 等待、平均負載、記憶體、PSI 和 sched_ext 狀態。第一筆 CPU 尚無時間差，缺失的 PSI 也以 null 表示。採樣失敗時 health 回傳 503，status 保留最後成功時間和資料。trialPlan 僅描述 SCX 核心前提。背景後端見 auto.backends，選擇和結果見 auto_choice 及 auto_finished。直接執行 npm run runtime 提供唯讀監控。專案的 ./start.sh 會加上 --auto 啟用背景調度，詳見根目錄 README。
 
 ## 多 Agent 診斷
 

@@ -54,7 +54,9 @@ async function startServer() {
             .finally(() => { pending = undefined; });
     });
 
-    let auto: ReturnType<typeof createAuto>;
+    // Preserve the original monitoring-only switch unless automatic routing is explicitly enabled.
+    const automatic = process.env.DG_AUTO ?? process.env.DG_AUTO_SCX;
+    const auto = values.auto && automatic !== "0" ? await createAuto(record) : undefined;
     const server = createServer((req, res) => {
         const send = (code: number, body: unknown) => {
             res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
@@ -74,7 +76,6 @@ async function startServer() {
         const addr = server.address();
         if (!addr || typeof addr === "string") throw new Error("No TCP listener");
         record("listening", { port: addr.port });
-        if (values.auto && process.env.DG_AUTO_SCX !== "0") auto = createAuto(record);
         const timer = setInterval(async () => {
             if (sampling) return;
             sampling = true;

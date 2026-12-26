@@ -42,3 +42,46 @@ test("loopback runtime samples Linux and detects slow requests without model cal
     child.kill("SIGTERM");
     assert.deepEqual(await exit, [0, null]);
 });
+
+test("automatic CPU backend selection survives missing sched_ext and rejects partial or unavailable choices", async () => {
+    const { createController } = await import("../cmd/runtime/auto.js");
+    for (const backend of ["cgroup_v1", "cgroup_v2"] as const) {
+        for (const choice of [backend, "rusty", "partial", "default", "unmanaged"]) {
+            const target = { id: "42/500", pid: 42, start: "500", origin: "/dg-auto", backend, percent: 50 };
+            let diagnoses = 0, writes = 0;
+            const controller = createController(() => {}, { binary: "", ops: "", allowTuning: false }, {
+                groups: {
+                    backend, percent: 50, bound: undefined, managed: "/dg-auto",
+                    async select(ids) { return choice !== "unmanaged" && ids.includes(target.id) ? target : undefined; },
+                    async run(t) {
+                        assert.equal(t, target);
+                        writes++;
+                        return { verified: true, restored: true };
+                    }
+                },
+                status() { throw Error("No SCX status"); }, launch() { throw Error("No SCX launch"); },
+                async lock() { throw Error("No SCX lock"); },
+                cores: 8, delay: { count: 1, percentile: () => 5e6, reset() {}, disable: () => true },
+                async diagnose() {
+                    diagnoses++;
+                    const selected = choice === "partial" || choice === "unmanaged" ? backend : choice;
+                    return { summary: "CHOICE=" + selected, reports: {}, partial: choice === "partial", failed: [] };
+                }
+            });
+            try {
+                for (let i = 0; i < 22; i++) {
+                    controller.observe({
+                        processes: [{ pid: 42, id: target.id, hot: i, name: "worker", threads: 1, runnable: true,
+                            cpuPct: 99, writeBps: 0 }],
+                        workload: i >= 20 ? { kind: "hot", ids: [target.id] } : { kind: "normal", ids: [] },
+                        schedExt: { state: "unknown" }, enableSeq: null, runnable: 1
+                    } as Parameters<typeof controller.observe>[0]);
+                }
+                await sleep(5);
+                assert.equal(diagnoses, 1);
+                assert.equal(writes, Number(choice === backend));
+                if (choice === backend) assert.equal(controller.state().lastOutcome, "quota_verified");
+            } finally { controller.stop(); }
+        }
+    }
+});

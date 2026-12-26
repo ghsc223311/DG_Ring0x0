@@ -1,3 +1,4 @@
+import { detectGroups, type Groups } from "./cgroup.js";
 import { evaluateWindow, matches, planFor, stableTargets, type Pressure, type Profile } from "./pressure.js";
 import { setTimeout as wait } from "node:timers/promises";
 import { metricFor, summarize, type Score, type Task } from "./workload.js";
@@ -51,23 +52,30 @@ function launch(binary: string, profile: Profile) {
     };
 }
 
-export function createAuto(log: Log) {
+export async function createAuto(log: Log) {
     let config: ReturnType<typeof discover>;
     try {
+        if (process.env.DG_AUTO_SCX === "0") throw Error("DG_AUTO_SCX=0");
         status();
+        if (process.getuid?.() !== 0) throw Error("SCX requires privileged runtime");
         config = discover();
     } catch (e) {
-        log("auto_unavailable", { reason: String(e) });
-        return;
+        log("backend_unavailable", { backend: "sched_ext", reason: String(e) });
+        config = { binary: "", ops: "", allowTuning: false };
     }
+    const groups = await detectGroups().catch(error => {
+        log("backend_unavailable", { backend: "cgroup", reason: String(error) });
+        return undefined;
+    });
     const delay = monitorEventLoopDelay({ resolution: 10 });
     delay.enable();
     return createController(log, config, {
-        status, launch, diagnose, lock: acquireCpuOperationLock, delay, cores: cpus().length
+        groups, status, launch, diagnose, lock: acquireCpuOperationLock, delay, cores: cpus().length
     });
 }
 
 type ControllerServices = {
+    groups?: Groups;
     status: typeof status;
     launch: typeof launch;
     diagnose: typeof diagnose;
@@ -106,9 +114,14 @@ export function createController(log: Log, config: ReturnType<typeof discover>, 
     let lastResult: Record<string, unknown> | undefined;
     let skipTransition = false;
     const average = () => latency.reduce((a,b) => a+b, 0) / latency.length;
-    log("auto_ready", { ...config, cores });
+    const backends = [...(config.binary ? ["sched_ext"] : []), ...(services.groups ? [services.groups.backend] : [])];
+    let lastBackend: string | undefined;
+    let externalScheduler = false;
+    let groupTrial: AbortController | undefined;
+    log("auto_ready", { ...config, cores, backends, bound: services.groups?.bound, managed: services.groups?.managed });
 
     function cancel(reason: string) {
+        groupTrial?.abort(new Error(reason));
         if (trial && !trial.signal.aborted) {
             log("auto_release", { reason });
             trial.abort(new Error(reason));
@@ -169,7 +182,7 @@ export function createController(log: Log, config: ReturnType<typeof discover>, 
             const outcome = fault ? "recovery_failed" : released ? reason :
                 result.success ? "time_limit" : "trial_failed";
             log("auto_finished", {
-                profile, outcome, restored: result.restored, before: result.before,
+                backend: "sched_ext", profile, outcome, restored: result.restored, before: result.before,
                 active: result.active, after: result.after,
                 executionError: released ? undefined : result.executionError,
                 recoveryError: result.recoveryError
@@ -214,21 +227,36 @@ export function createController(log: Log, config: ReturnType<typeof discover>, 
     }
 
     async function decide(epoch: number, observations: string, selected: Pressure,
-        metric: ReturnType<typeof metricFor>, model: AbortController) {
-        const readOnly = selected.kind === "hot";
+        metric: ReturnType<typeof metricFor>, model: AbortController, scx: boolean, schedulerBusy: boolean) {
+        pending = { model, selected };
+        phase = "deciding";
+        let candidate;
+        try {
+            if (services.groups && !schedulerBusy) candidate = await services.groups.select(selected.ids);
+            model.signal.throwIfAborted();
+        } catch (error) { pending = undefined; throw error; }
+        const readOnly = !candidate && !scx;
+        const choices = [...(scx ? ["sched_ext"] : []), ...(candidate ? [candidate.backend] : [])];
+        lastBackend = undefined;
+        log("auto_candidates", { choices, target: candidate, scope: selected.kind });
         phase = readOnly ? "diagnosing" : "deciding";
         log("auto_trigger", { scope: selected.kind, observations });
         const options = config.allowTuning
             ? "可選 default、rusty、throughput、rusty,throughput 或 throughput,rusty。throughput 是 rusty 的過載時間片 5000 微秒，適合持續計算。可列出兩項，只有首選無明顯收益並已回復時才試第二項。"
             : "可選 default 或 rusty。";
-        const instructions = readOnly ? "本次僅做進程級診斷。請在 200 字內說明熱點證據及是否存在爭用，不執行資源變更。" :
+        let instructions = readOnly ? "本次僅做進程級診斷。請在 200 字內說明熱點證據及是否存在爭用，不執行資源變更。" :
             "這是即時負載，window 為逐秒採樣，busy、ioWait 為百分比。四個專家完成後依證據選擇短時試驗，在 200 字內說明理由，證據不足則保留 default。" +
             "只有 kind=pinned 才表示已證實多個進程綁同一核心。切換影響全機，不能改變 CPU 親和性。" +
             "metric 是驗證目標，wchar_per_second 評估寫入速率，min_process_cpu_share 評估最少獲得 CPU 的進程份額。需有兩輪改善至少 5%，請考慮 previous 中上次實測。" +
             options + "最後一行嚴格寫 CHOICE=選項，勿使用 Markdown。";
-        const task = readOnly ? "診斷單進程持續高 CPU。" : "判斷持續 CPU 爭用的調度策略。";
+        if (candidate) {
+            const quota = "目前授權對 PID " + candidate.pid + " 在高負載時試行單核 " + candidate.percent +
+                "% 上限五秒後自動還原。此目標是限制用量，不以吞吐提升為目標。若持續超標且無其他瓶頸，優先建議 CHOICE=" + candidate.backend +
+                "，否則可選 CHOICE=default。全文限 120 字。最後一行必須完整包含大寫 CHOICE 和等號，禁止只寫後端名稱。範例最後一行如下\nCHOICE=" + candidate.backend;
+            instructions = (scx ? instructions : "先委派四名專家調查，簡述證據。") + quota;
+        }
+        const task = readOnly ? "僅診斷 CPU 負載，無可用寫入後端。" : "根據授權與負載選擇 CPU 後端。";
         const { signal } = model;
-        pending = { model, selected };
         const expired = new Promise<never>((_, reject) => {
             signal.addEventListener("abort", () => reject(signal.reason), { once: true });
         });
@@ -250,8 +278,37 @@ export function createController(log: Log, config: ReturnType<typeof discover>, 
             log("process_diagnosed", { targets: selected.ids, summary: result.summary, partial: result.partial });
             return;
         }
-        const plan = planFor(result.summary, result.partial, config.allowTuning);
-        log("auto_choice", { plan, partial: result.partial, summary: result.summary });
+        const lines = result.summary.trim().split(/\r?\n/).filter(line => line.startsWith("CHOICE="));
+        if (candidate && services.groups && !result.partial && lines.length === 1 &&
+            lines[0] === "CHOICE=" + candidate.backend && result.summary.trim().endsWith(lines[0])) {
+            if (epoch !== generation || stopped || externalScheduler || !scope.ids.includes(candidate.id) ||
+                performance.now() - last > 2500 || !stableTargets(selected, rows).includes(candidate.id)) {
+                lastOutcome = "stale";
+                log("auto_stale", { reason: "target_changed" });
+                return;
+            }
+            const backend = lastBackend = candidate.backend;
+            log("auto_choice", { backend, summary: result.summary, target: candidate });
+            groupTrial = new AbortController();
+            phase = "cgroup_trial";
+            try {
+                const result = await services.groups.run(candidate, groupTrial.signal, log);
+                fault = !result.restored;
+                lastOutcome = fault ? "recovery_failed" : result.verified ? "quota_verified" : "unverified";
+                lastResult = { backend, ...result, targets: [candidate.id] };
+                log("auto_finished", { ...lastResult, outcome: lastOutcome });
+            } catch (error) {
+                fault = String(error).includes("recovery_failed");
+                if (fault) {
+                    lastOutcome = "recovery_failed";
+                    log("auto_finished", { backend, outcome: lastOutcome, restored: false, reason: String(error) });
+                } else throw error;
+            } finally { groupTrial = undefined; }
+            return;
+        }
+        const plan = scx ? planFor(result.summary, result.partial, config.allowTuning) : [];
+        if (plan.length) lastBackend = "sched_ext";
+        log("auto_choice", { backend: plan.length ? "sched_ext" : "default", plan, partial: result.partial, summary: result.summary });
         if (!plan.length) {
             lastOutcome = result.partial ? "partial" :
                 result.summary.trim().endsWith("CHOICE=default") ? "default" : "invalid_choice";
@@ -320,30 +377,35 @@ export function createController(log: Log, config: ReturnType<typeof discover>, 
             if (task.hot === 20) log("process_hot", { process: task });
         }
         if (trial) return verify(sample);
+        if (groupTrial) {
+            if (sample.schedExt.state === "enabled") cancel("scheduler_changed");
+            return;
+        }
 
         const current = sample.workload;
-        const ready = sample.schedExt.state === "disabled" &&
+        externalScheduler = sample.schedExt.state === "enabled";
+        const ready = !!config.binary && sample.schedExt.state === "disabled" &&
             sample.trialPlan.status === "operator_required" && sample.enableSeq !== null;
         if (phase === "rebaseline") {
             if (!ready || current.kind !== targets.kind || current.pinnedCpu !== targets.pinnedCpu ||
                 !matches(targets, sample.processes)) resetPressure();
             return;
         }
-        if (scope.kind !== current.kind || scope.pinnedCpu !== current.pinnedCpu || seq !== sample.enableSeq ||
+        if (scope.kind !== current.kind || scope.pinnedCpu !== current.pinnedCpu || seq !== (sample.enableSeq ?? "") ||
             (pending && !matches(pending.selected, sample.processes))) resetPressure();
         scope = current;
         seq = sample.enableSeq ?? "";
-        if (!ready || current.kind === "normal") {
+        if (current.kind === "normal") {
             resetPressure();
             return;
         }
         const busy = sample.cpu?.busyPct ?? 0;
         window.push({ busy, runnable: sample.runnable, ioWait: sample.cpu?.ioWaitPct ?? 0 });
         if (window.length > 20) window.shift();
-        const readOnly = current.kind === "hot";
+        const singleHot = current.kind === "hot";
         if (phase !== "watching") return;
-        if (readOnly) {
-            if (now < nextHot || !sample.processes.some(t => t.hot === 20)) return;
+        if (singleHot) {
+            if (now < nextHot || !sample.processes.some(t => t.hot >= 20)) return;
         } else if (now < cooldown || window.length < 20) return;
         const ids = stableTargets(current, rows);
         if (!ids.length || (current.kind === "pinned" && ids.length < 2)) return;
@@ -356,11 +418,11 @@ export function createController(log: Log, config: ReturnType<typeof discover>, 
         const base = summarize(rows, ids);
         if (!base) return;
         const metric = metricFor(base);
-        const evidence = JSON.stringify({ kind: current.kind, processes, metric: readOnly ? undefined : metric, previous, window, cores,
+        const evidence = JSON.stringify({ kind: current.kind, processes, metric: singleHot ? undefined : metric, previous, window, cores,
             eventLoopP99Ms: average(), cpuUnit: "100% = 1 logical core", writeUnit: "wchar/s including /dev/null" });
-        if (!readOnly) { lastResult = undefined; lastOutcome = undefined; }
+        lastResult = undefined; lastOutcome = undefined;
         const model = new AbortController();
-        void decide(generation, evidence, selected, metric, model).catch(e => {
+        void decide(generation, evidence, selected, metric, model, ready && !singleHot, sample.schedExt.state === "enabled").catch(e => {
             if (model.signal.aborted) {
                 const reason = model.signal.reason.message;
                 lastOutcome = reason === "workload_changed" ? "stale" : reason;
@@ -372,7 +434,7 @@ export function createController(log: Log, config: ReturnType<typeof discover>, 
         }).finally(() => {
             phase = fault ? "recovery_failed" : "watching";
             if (model.signal.aborted && lastOutcome === "stale") return;
-            if (readOnly) nextHot = performance.now() + 300000;
+            if (singleHot) nextHot = performance.now() + 300000;
             else {
                 cooldown = performance.now() + 300000;
                 resetPressure();
@@ -383,7 +445,8 @@ export function createController(log: Log, config: ReturnType<typeof discover>, 
     return {
         observe,
         state: () => ({
-            phase, activeProfile, lastOutcome, lastDiagnosis, lastResult, scheduler: config.ops,
+            phase, activeProfile, lastOutcome, lastDiagnosis, lastResult, scheduler: config.ops || null, backends, lastBackend,
+            cgroup: services.groups && { backend: services.groups.backend, bound: services.groups.bound, managed: services.groups.managed, percent: services.groups.percent },
             high: window.length, cooldownSeconds: Math.max(0, Math.ceil((cooldown - performance.now()) / 1000))
         }),
         failed() { resetPressure(); rows = []; latency = []; cancel("sampling_failed"); },

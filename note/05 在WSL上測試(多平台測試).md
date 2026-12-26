@@ -1,4 +1,4 @@
-# 05　在WSL上測試
+# 05　在WSL上測試(多平台測試)
 
 2026.12.26　｜　DG_Ring0x0 開發日記
 
@@ -77,6 +77,14 @@ ENOENT: no such file or directory, open '/sys/kernel/sched_ext/enable_seq'
 
 加入了一些agent能用的cgroup tools : 
 `"inspect_process_cpu_v2", "limit_process_cpu_v2", "list_process_limits_v2"`
+
+一定要用下面的才可以使用cgroup：
+
+```sh
+./agent.sh --sudo
+```
+
+## runtime 在 WSL 不能用了
 
 因為agent的限權不是很夠: 所以目前的wsl只支持在./agent.sh上使用cli互動模式做cgroup控制 , 但在OpenEuler上是可以全部功能都可以用的。
 

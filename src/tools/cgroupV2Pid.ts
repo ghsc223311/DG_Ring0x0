@@ -146,7 +146,16 @@ export const listLimitsV2 = defineTool({
     }
 });
 
-export function limitPidV2(confirm?: ConfirmLimit) {
+export async function unattendedTrialAllowed(pid: number, start: string, percent: number, seconds: number) {
+    // Check only the exact bounded operation. Never authenticate or open a terminal here.
+    try {
+        await run("/usr/bin/sudo", ["-n", "-l", "--", installed, String(pid), start, String(percent),
+            String(seconds), "trial", "100"], { timeout: 2000 });
+        return true;
+    } catch { return false; }
+}
+
+export function limitPidV2(confirm?: ConfirmLimit, backgroundOrigin?: string) {
     return defineTool({
         name: "limit_process_cpu_v2", label: "設定或解除 PID CPU 配額",
         description: "trial 需 percent 和 seconds，到時還原。hold 需 percent，保持至解除。release 移回原組，不填 percent 或 seconds。每次均須終端確認。",
@@ -159,6 +168,8 @@ export function limitPidV2(confirm?: ConfirmLimit) {
         }, { additionalProperties: false }),
         async execute(_id, { pid, expectedStartTicks, percent: requested, seconds: duration, weight: requestedWeight, mode = "trial" }, signal) {
             policyCheck("cpu", "limit_process_cpu_v2");
+            const background = backgroundOrigin !== undefined;
+            if (background && mode !== "trial") throw Error("Only bounded trials allowed");
             if (!confirm) throw Error("需要互動終端確認");
             const weight = requestedWeight ?? 100;
             const seconds = duration ?? 2, percent = requested ?? 100;
@@ -171,6 +182,7 @@ export function limitPidV2(confirm?: ConfirmLimit) {
                 !Number.isInteger(seconds) || seconds < 2 || seconds > 60 || !/^\d+$/.test(expectedStartTicks))
                 throw Error("Invalid PID limit");
             const sample = await samplePid(pid, signal);
+            if (background && sample.path !== backgroundOrigin) throw Error("Target moved before trial");
             if (sample.startTicks !== expectedStartTicks) throw Error("PID changed");
             const { limit } = sample;
             if (limit.mode === "blocked") return reply({ applied: false, reason: limit.reason });
@@ -188,7 +200,7 @@ export function limitPidV2(confirm?: ConfirmLimit) {
                 const args = [pid, expectedStartTicks, percent, seconds, mode, weight].map(String);
                 // sudo reads its password from the controlling terminal, never from the model.
                 const pending = sudo
-                    ? run("/usr/bin/sudo", ["--", installed, ...args])
+                    ? run("/usr/bin/sudo", [...(background ? ["-n"] : []), "--", installed, ...args])
                     : run("/usr/bin/python3", ["-IS", helper, ...args]);
                 const cancel = () => { pending.child.kill("SIGTERM"); };
                 signal?.addEventListener("abort", cancel, { once: true });
