@@ -1,13 +1,15 @@
 
 import { Type } from "typebox";
+import { Check } from "typebox/value";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 
 import { InteractiveRequest, type Execution, type Role } from "../core/interactiveRequest.js";
 import { createRuntime } from "../core/runtime.js";
+import { ScheduleHistory } from "../core/ebpfSchedule.js";
 import { policyCheck } from "../policy/guard.js";
 
 import type { ConfirmLimit } from "../tools/cgroupV2Pid.js";
-import { cpuAgent, cpuManagementOverview, diagnoseForegroundLatency, usesV2Cpu } from "./cpu.js";
+import { cpuAgent, cpuManagementOverview, cpuSchedule, diagnoseForegroundLatency, usesV2Cpu } from "./cpu.js";
 import { networkAgent } from "./network.js";
 import { securityAgent } from "./security.js";
 import { memoryAgent } from "./memory.js";
@@ -17,23 +19,44 @@ export function dispatchForegroundLatency(latencyMs: readonly number[]) {
     return diagnoseForegroundLatency(latencyMs);
 }
 
+const scheduleParams = Type.Object({
+    pid: Type.Integer({ minimum: 1, maximum: 2147483647 }),
+    seconds: Type.Integer({ minimum: 1, maximum: 5 }),
+    comparePrevious: Type.Optional(Type.Boolean())
+}, { additionalProperties: false, description: "仅用于单 PID 的 eBPF CPU 调度只读采样或与上次采样比较，直接交付完整报告。" });
+
 export async function createSupervisor(confirm?: ConfirmLimit) {
     let current: InteractiveRequest | undefined;
+    const history = new ScheduleHistory();
+    let directReport: string | undefined;
     function delegate(role: Role, description: string, run: (task: string, execution: Execution) => Promise<string>) {
         const name = "delegate_" + role;
         return defineTool({
             name, label: role + " Agent", description,
             parameters: Type.Object({
                 task: Type.String({ minLength: 1 }),
-                ...(role === "cpu" && { cgroupOverview: Type.Optional(Type.Boolean({
-                    description: "仅查询 cgroup 版本、管理根和 CPU 管理能力时设为 true。指定 PID、子组、性能采样、试验或修改时不要使用。"
-                })) }),
+                ...(role === "cpu" && {
+                    ebpfSchedule: Type.Optional(scheduleParams),
+                    cgroupOverview: Type.Optional(Type.Boolean({
+                        description: "仅查询 cgroup 版本、管理根和 CPU 管理能力时设为 true。指定 PID、子组、性能采样、试验或修改时不要使用。"
+                    }))
+                }),
                 missingEvidence: Type.Optional(Type.String({ minLength: 1, maxLength: 300,
                     description: "仅在首次报告返回后确需只读补采时填写，具体说明缺少的指标和原因。" }))
             }),
             execute: async (id, params, signal, _update, context) => {
                 policyCheck("supervisor", name);
                 if (!current) throw new Error("没有正在处理的用户请求");
+                const schedule = params.ebpfSchedule;
+                if (role === "cpu" && Check(scheduleParams, schedule) && !params.cgroupOverview && !params.missingEvidence) {
+                    const result = await current.delegate(role, params, signal, (_, execution) =>
+                        cpuSchedule(id, context, execution, history, schedule));
+                    if (result.details.status === "completed" || result.details.status === "partial") {
+                        directReport = result.content[0].text;
+                        return { ...result, terminate: true };
+                    }
+                    return result;
+                }
                 const overview = role === "cpu" && params.cgroupOverview === true && !params.missingEvidence;
                 return current.delegate(role, params, signal, overview
                     ? (_, execution) => cpuManagementOverview(id, context, execution)
@@ -67,6 +90,7 @@ DG_Ring0x0 是一个自适应的 Linux 资源管理框架。
 - Security Agent（本機核心防護與進程限制唯讀核對）
 
 Rules:
+- 整条请求仅为单个 PID 的只读 eBPF CPU 调度诊断时，必须调用 delegate_cpu 并传 ebpfSchedule（pid、seconds，默认 2 秒，要求与上次比较时 comparePrevious=true）。该模式直接给出每核和进程 CPU、亲和性、最近运行核、等待分位数、抢占和迁移、瓶颈与建议。不要在 task 重写基线数值。需其他指标、多个任务、指定其他基线或禁止挂载时不使用此模式。
 - 只问 cgroup 版本或 CPU 管理能力时，调用 delegate_cpu 并传 cgroupOverview=true，按实测摘要回答，不增加负载、PID、调度器或默认配额查询。区分控制器挂载、项目能力和实际写权限。未实测不可声称 RT 接口可用。无受管子组不代表整机无限制。
 - 综合诊断只请求用户关心的维度。未经要求不追加进程排行、中断、PSI 等专项检查。保留工具给出的数据来源，不自行推测采集命令。
 - 每核使用率与可运行数来自 /proc/stat，进程占用来自 /proc/PID/stat，socket 汇总来自 /proc/net/sockstat。get_cpu_usage 用 os.cpus() 独立采样，不同窗口不能直接比较。1024 微秒是 1.024 毫秒。达到阈值的计数为零不能说没有调度等待。TCP 探针计数为零不能证明全网无流量。
@@ -97,7 +121,7 @@ ${pidRules}
 
         tools: [
             delegate("cpu", "委派 eBPF、系统调用、CPU 资源诊断与管理任务", (task, execution) =>
-                cpuAgent(task, confirm, execution)),
+                cpuAgent(task, confirm, execution, history)),
             delegate("memory", "委派内存使用、压力及优化分析", (task, ctx) => memoryAgent(task, ctx.signal)),
             delegate("network", "委派本機網路診斷", (task, ctx) => networkAgent(task, ctx.signal)),
             delegate("security", "委派本機安全設定檢查", (task, ctx) => securityAgent(task, ctx.signal))
@@ -115,6 +139,7 @@ ${pidRules}
             request.signal.addEventListener("abort", abort, { once: true });
             try {
                 await session.prompt(task);
+                if (directReport && request.singleReport) return directReport;
                 if (request.signal.aborted) return request.summary("本次诊断超时。");
                 const last = session.messages.at(-1);
                 if (request.exceededLimit) return request.summary("已达到委派上限，以下为已有的报告。");
@@ -131,6 +156,7 @@ ${pidRules}
             } finally {
                 request.signal.removeEventListener("abort", abort);
                 request.close();
+                directReport = undefined;
                 current = undefined;
             }
         }

@@ -13,6 +13,8 @@ import { getEbpfMetrics } from "../tools/ebpf.js";
 import { detectCgroup, listCgroups } from "../tools/cgroup.js";
 import { cgroupSummary } from "../core/cgroupOverview.js";
 import { IncompleteDiagnosis } from "../core/diagnosisRecovery.js";
+import { ScheduleHistory } from "../core/ebpfSchedule.js";
+import type { queryEbpf } from "../core/ebpfQuery.js";
 
 const v2Skill = () => readFile(new URL("../../skills/cgroup-v2-cpu/SKILL.md", import.meta.url), "utf8");
 
@@ -139,13 +141,45 @@ export function interactiveCpuTools(tools: ToolDefinition[], execution: Executio
     });
 }
 
-export async function cpuAgent(task: string, confirm?: ConfirmLimit, execution?: Execution): Promise<string> {
+// The scheduling-only delegation uses the same guarded tool, with no generation after sampling.
+export async function cpuSchedule(id: string, context: Parameters<ToolDefinition["execute"]>[4],
+    execution: Execution, history: ScheduleHistory, params: { pid: number; seconds: number; comparePrevious?: boolean }) {
+    execution.signal.throwIfAborted();
+    const result = await getEbpfMetrics.execute(id, { pid: params.pid, seconds: params.seconds },
+        execution.signal, undefined, context);
+    const data: Awaited<ReturnType<typeof queryEbpf>> = result.details;
+    if (result.isError || !("samples" in data))
+        throw new Error(`get_ebpf_metrics 采样失败（${data.code}）`);
+    const report = history.report(data, params.comparePrevious === true);
+    if (data.code !== "OK") throw new IncompleteDiagnosis(report, true, [getEbpfMetrics.name]);
+    return report;
+}
+
+export async function cpuAgent(task: string, confirm?: ConfirmLimit, execution?: Execution,
+    history?: ScheduleHistory): Promise<string> {
     console.log(`[CPU Agent] Task: ${task}`);
     const config = await usesV2Cpu() ? await v2CpuConfig(confirm) : await cpuAgentConfig();
     if (!execution) return runAgent(config, task);
+    const tools = interactiveCpuTools(config.tools, execution);
+    // Ordinary delegations can also establish a baseline. Keep the full result in details.
+    const probe = tools.indexOf(getEbpfMetrics);
+    if (history && probe >= 0) tools[probe] = {
+        ...getEbpfMetrics,
+        execute: async (...args) => {
+            const result = await getEbpfMetrics.execute(...args);
+            const data: Awaited<ReturnType<typeof queryEbpf>> = result.details;
+            if (result.isError || !("samples" in data) || data.status.scope !== "target") return result;
+            const scheduleReport = history.report(data, /对比|比较|上次|上一|基线|比較|對比|baseline|compare/i.test(task));
+            const content = !data.samples.some(s => s.proc?.topCpu !== undefined) &&
+                /调度等待|抢占|亲和性|調度等待|搶佔|親和性|affinity|preemption/i.test(task) &&
+                !/系统调用|系統呼叫|syscall|内核|内存|网络|磁盘|排行|逐秒|每秒|逐窗|切换|唤醒|慢调用|\bi\/?o\b|tcp|memory|network|disk/i.test(task)
+                ? [{ type: "text" as const, text: scheduleReport }] : result.content;
+            return { ...result, content, details: { ...data, scheduleReport } };
+        }
+    };
     return runAgent({
         ...config,
-        tools: interactiveCpuTools(config.tools, execution),
+        tools,
         isolated: execution.followUp || ("isolated" in config && config.isolated),
         systemPrompt: config.systemPrompt + (execution.followUp ? "\n本次仅限只读补采，禁止调整资源或执行试验。" : "")
     }, task, execution.signal, readOnly);

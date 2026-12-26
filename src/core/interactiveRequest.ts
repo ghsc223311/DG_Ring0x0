@@ -56,6 +56,7 @@ export class InteractiveRequest {
     }
     get signal() { return this.deadline.controller.signal; }
     get exceededLimit() { return this.attempts > 8; }
+    get singleReport() { return this.executions === 1; }
     close() { this.deadline.stop(); }
     summary(reason: string, partialOnly = false) {
         const reports = [...this.jobs].flatMap(([role, jobs]) =>

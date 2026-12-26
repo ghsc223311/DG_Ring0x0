@@ -1,4 +1,6 @@
 import { moduleNames } from "./ebpf.js";
+import { ScheduleHistory, waitReading } from "./ebpfSchedule.js";
+import type { reportCollector } from "./ebpfQuery.js";
 import { cgroupSummary } from "./cgroupOverview.js";
 
 export type DiagnosisMessage = {
@@ -30,16 +32,15 @@ function ebpfSummary(data: Record<string, unknown>) {
         `kernelPaths=${status.kernelPaths}，kernelPathStatus=${status.kernelPathStatus}。${status.kernelPathMeaning ?? ""}`
     ];
     if (status.scope === "system") lines.push("全系统模式下 scheduling=null 属于预期，系统调度等待看 systemWait。");
-    if (Array.isArray(data.limitations) && data.limitations.length) lines.push(brief(data.limitations, 500));
-    if (data.combinedWait) lines.push("combinedWait=" + brief(data.combinedWait, 700));
-    if (status.scope === "target") {
-        const target = samples.map(s => ({
-            target: record(s.proc) ? s.proc.target : undefined,
-            targetWait: s.targetWait, scheduling: s.scheduling
-        }));
-        lines.push("目标窗口=" + brief(target, 900));
+    const report = data as ReturnType<typeof reportCollector>;
+    if (status.scope === "target" && samples.length) {
+        lines.push(typeof data.scheduleReport === "string" ? data.scheduleReport :
+            new ScheduleHistory().report(report, false));
+    } else if (Array.isArray(data.limitations)) lines.push(...data.limitations);
+    if (report.combinedWait?.system) lines.push("系统调度等待 " + waitReading(report.combinedWait.system));
+    if (Array.isArray(data.slowest)) for (const call of data.slowest.filter(record).slice(0, 5)) {
+        lines.push(`慢调用 ${call.name}，TID ${call.tid}，耗时 ${call.elapsedUs} µs，内层 ${call.innerUs ?? "未知"} µs，${call.errorName ?? "返回状态未知"}`);
     }
-    if (Array.isArray(data.slowest) && data.slowest.length) lines.push("慢调用=" + brief(data.slowest, 750));
     return lines.join("\n");
 }
 
@@ -68,6 +69,7 @@ export function recoverDiagnosis(messages: readonly DiagnosisMessage[], allowed:
     const sources = new Set<string>();
     const failures: string[] = [];
     let excluded = false;
+    const schedules: string[] = [];
     for (const m of messages) {
         if (m.role !== "toolResult" || !m.toolName) continue;
         const name = m.toolName;
@@ -83,16 +85,20 @@ export function recoverDiagnosis(messages: readonly DiagnosisMessage[], allowed:
         const group = cgroupSummary(name, data);
         sources.add(name);
         const line = `${name}：${ebpf ? ebpfSummary(data) : group ?? cpuReading(name, data)}`;
-        if (ebpf || group) results.unshift(line);
+        if (ebpf && record(data.status) && data.status.scope === "target" &&
+            Array.isArray(data.samples) && data.samples.length) schedules.push(line);
+        else if (ebpf || group) results.unshift(line);
         else results.push(line);
     }
-    const lines = [cause, results.length ? "部分结果，仅保留本次只读工具实测，分析未完成。" : "未取得可恢复的只读数据。"];
+    // Never slice a scheduling report between CPU IDs or before the baseline and conclusion.
+    const lines = schedules.length ? [reason ?? "模型未完成补充解读，以下为本次实测与本地调度分析。", ...schedules] :
+        [cause, results.length ? "部分结果，仅保留本次只读工具实测，分析未完成。" : "未取得可恢复的只读数据。"];
     if (results.length) lines.push(brief(results.join("\n"), 6000));
     if (failures.length) lines.push("工具失败或缺失：" + brief(failures.join("，"), 500));
     if (excluded) lines.push("其他工具的执行结果未纳入摘要，不得推断调整成功或重试操作。");
-    if (results.length && !excluded && stop === "length" && Array.isArray(assistant?.content)) {
+    if (!schedules.length && results.length && !excluded && stop === "length" && Array.isArray(assistant?.content)) {
         const fragment = assistant.content.filter(c => c.type === "text").map(c => c.text).join("").trim();
         if (fragment) lines.push("模型片段（已截断，未经核实）：" + brief(fragment, 800));
     }
-    return new IncompleteDiagnosis(lines.join("\n"), results.length > 0, [...sources]);
+    return new IncompleteDiagnosis(lines.join("\n"), sources.size > 0, [...sources]);
 }

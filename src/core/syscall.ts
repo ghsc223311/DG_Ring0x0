@@ -39,7 +39,7 @@ function pathStatus(scope: SyscallSample["scope"], enabled: boolean, module: str
     return enabled ? "active" : "unavailable";
 }
 
-export function describeCollector(status: { pid: number; syscall: string; kernelPaths: boolean }) {
+export function describeCollector(status: { pid: number; syscall: string; kernelPaths: boolean; cpu?: string }) {
     const scope = status.pid === 0 ? "system" : "target";
     const kernelPathStatus = pathStatus(scope, status.kernelPaths, status.syscall);
     return { ...status, scope, kernelPathStatus, kernelPathMeaning: pathMeanings[kernelPathStatus] };

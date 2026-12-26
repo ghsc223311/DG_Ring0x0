@@ -77,6 +77,9 @@ export function reportCollector(output: string, pid: number, seconds: number, wi
     if (frames.some(f => f.event === "sample" && f.omitted)) limitations.add("线程明细已限流。");
     return {
         code: exited ? "TARGET_EXIT" : limitations.size ? "PARTIAL" : "OK",
+        targetStart: pid && native.length ? windows?.get(native[0].monoMs)?.targetStart : undefined,
+        cpuComplete: !exited && samples.length === seconds && status.cpu === "active" &&
+            frames.every(f => f.event !== "sample" || (f.cpu && !f.cpu.mapErrors && !f.cpu.dropped && !f.cpu.omitted)),
         status, samples, slowest, limitations: [...limitations],
         combinedWait: {
             system: combinedWait(native.flatMap(r => r.cpu ? [r.cpu.wait] : [])),

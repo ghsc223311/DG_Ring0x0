@@ -5,6 +5,8 @@ import { parseProcess, summarizeAffinity } from "../src/core/ebpfProc.js";
 import { createSampler } from "../src/core/ebpfSampler.js";
 import { reportCollector } from "../src/core/ebpfQuery.js";
 import { explainSlowCall } from "../src/core/syscallErrors.js";
+import { ScheduleHistory } from "../src/core/ebpfSchedule.js";
+import { recoverDiagnosis } from "../src/core/diagnosisRecovery.js";
 
 function histogram(low: number, middle: number, high: number) {
     const bins = Array<number>(24).fill(0);
@@ -77,6 +79,7 @@ test("Agent joins each live proc delta to its own native interval and exposes ta
     sample(baseline);
     const data = sample(row)!;
     assert.equal(data.aligned, true);
+    assert.equal(data.targetStart, "11");
     const output = [{ event: "status", pid: 42, cpu: "active" }, baseline, row]
         .map(frame => JSON.stringify(frame)).join("\n");
     const r = reportCollector(output, 42, 1, new Map([[1100, data]])).samples[0];
@@ -90,6 +93,83 @@ test("Agent joins each live proc delta to its own native interval and exposes ta
     const next = sample({ ...row, monoMs: 2100 })!;
     assert.equal(next.aligned, false);
     assert.equal(next.target, null);
+    assert.equal(next.targetStart, undefined);
     assert.equal(next.affinity, null);
     assert.throws(() => sample({ ...row, monoMs: 4100 }), /interval/);
+});
+
+function scheduleSample(baseline = false, start = "11") {
+    const captures = Array.from({ length: 6 }, (_, i) => snap(i * 1000, start));
+    const sample = createSampler(42, false, false, 100, () => captures.shift()!);
+    sample({ event: "baseline", monoMs: 0, intervalMs: 0 });
+    const windows = new Map();
+    const frames = Array.from({ length: 5 }, (_, i) => {
+        const wait = histogram(0, 0, 0);
+        wait[baseline ? 4 : 13] = 79;
+        wait[baseline ? 9 : 13] += 5;
+        if (!baseline && i === 0) wait[14] = 1;
+        const row = { event: "sample", monoMs: (i + 1) * 1000, intervalMs: 1000,
+            cpu: { wait, targetWait: wait, targetPreemptions: baseline ? 5 + i % 2 : 70 + i,
+                targetMigrations: 0, cores: Array(256).fill({ cpu: 0, switches: 1000 }) } };
+        const proc = sample(row)!;
+        if (baseline) proc.target!.cpuPct = 96.7;
+        windows.set(row.monoMs, proc);
+        return row;
+    });
+    const status = { event: "status", pid: 42, cpu: "active", kernelPaths: true };
+    return reportCollector([status, ...frames].map(f => JSON.stringify(f)).join("\n"), 42, 5, windows);
+}
+
+test("five-window scheduling compares the last verified baseline and preserves all metrics on length", () => {
+    const session = new ScheduleHistory();
+    session.report(scheduleSample(true), false);
+    const data = scheduleSample();
+    const scheduleReport = session.report(data, true);
+    const recovered = recoverDiagnosis([
+        { role: "toolResult", toolName: "get_ebpf_metrics", details: { ...data, scheduleReport } },
+        { role: "assistant", stopReason: "length", content: [{ type: "text", text: "unsafe fragment" }] }
+    ], new Set(["get_ebpf_metrics"]));
+    assert.match(recovered.message, /5 窗共 5000 ms，目标 CPU 约 25.0%/);
+    assert.match(recovered.message, /CPU0=100.0%，CPU1=0.0%/);
+    assert.match(recovered.message, /亲和性（各线程一致）0，主线程最近运行核 0/);
+    assert.match(recovered.message, /421 个样本，P50 \[8192,16384\)，P95 \[8192,16384\)，P99 \[8192,16384\)/);
+    assert.match(recovered.message, /抢占 360 次.*迁移 0 次/);
+    assert.match(recovered.message, /上次有效基线.*96.7%/);
+    assert.match(recovered.message, /抢占 27 次/);
+    assert.match(recovered.message, /-71.7 个百分点.*P95 升至更高区间.*CPU0 的运行队列.*放宽亲和性/);
+    assert.doesNotMatch(recovered.message, /摘要已截短|unsafe fragment|达到长度上限|分析未完成|targetRunUs/);
+    assert.match(session.report(scheduleSample(false, "12"), true), /没有可核实/);
+    assert.match(new ScheduleHistory().report(data, true), /没有可核实/);
+});
+
+test("scheduling weighs proc durations, keeps missing counters unknown and withholds unsupported attribution", () => {
+    const data = scheduleSample();
+    data.samples[0].proc!.intervalMs = 800;
+    data.samples[0].proc!.target!.cpuPct = 100;
+    data.samples[1].proc!.aligned = false;
+    data.samples[2].scheduling!.targetMigrations = undefined;
+    data.samples[3].proc!.affinity = summarizeAffinity(["0", null], 2);
+    const history = new ScheduleHistory();
+    const report = history.report(data, false);
+    assert.match(report, /37.5%/);
+    assert.match(report, /迁移 未知/);
+    assert.match(report, /仅主线程/);
+    assert.match(report, /不可直接关联/);
+    assert.doesNotMatch(report, /主要瓶颈/);
+    assert.match(history.report(scheduleSample(), true), /没有可核实/);
+});
+
+test("the recovery text budget cannot cut off large core sets or the final diagnosis", () => {
+    const data = scheduleSample();
+    for (const sample of data.samples) {
+        sample.proc!.cores = Array.from({ length: 512 }, (_, cpu) => ({ cpu, busyPct: cpu ? 0 : 100 }));
+    }
+    const recovery = recoverDiagnosis([
+        { role: "toolResult", toolName: "get_ebpf_metrics", details: data },
+        { role: "assistant", stopReason: "length" }
+    ], new Set(["get_ebpf_metrics"]));
+    assert.equal(recovery.partial, true);
+    assert.match(recovery.message, /CPU511=0.0%/);
+    assert.match(recovery.message, /CPU0 的运行队列/);
+    assert.doesNotMatch(recovery.message, /摘要已截短/);
 });

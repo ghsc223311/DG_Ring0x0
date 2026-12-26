@@ -1,7 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { compare, snapshot } from "./ebpfProc.js";
 
-export type ProcWindow = ReturnType<typeof compare> & { aligned: boolean; skewMs: number; rankings: boolean };
+export type ProcWindow = ReturnType<typeof compare> & {
+    aligned: boolean; skewMs: number; rankings: boolean; targetStart?: string
+};
 
 // Capture at baseline and each native sample, before any model/report processing.
 export function createSampler(pid: number, io: boolean, rankings: boolean,
@@ -27,6 +29,7 @@ export function createSampler(pid: number, io: boolean, rankings: boolean,
         previousMono = frame.monoMs;
         before = after;
         const skewMs = Math.abs(proc.intervalMs - delta);
-        return { ...proc, rankings, skewMs, aligned: skewMs <= delta * 0.2 };
+        return { ...proc, rankings, skewMs, aligned: skewMs <= delta * 0.2,
+            targetStart: proc.target ? after.processes.get(pid)?.start : undefined };
     };
 }
