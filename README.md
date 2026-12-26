@@ -2,9 +2,13 @@
 
 面向 openEuler 的資源管理 Agent，適用於 OS Competition 2026。Supervisor 委派 CPU、記憶體、網路及安全診斷，支援 cgroup v1 管理與 v2 CPU 診斷、短測及既有 PID 限時及持續配額，sched_ext 用於調度器試驗。
 
-## 系統架構
+## 系統流程圖
 
-![DG_Ring0x0 多 Agent 系統架構](image/DG_Ring0x0_03.png)
+![DG_Ring0x0 背景負載感知](image/DG_Ring0x0_04.png)
+
+![DG_Ring0x0 CLI 互動](image/DG_Ring0x0_05.png)
+
+![DG_Ring0x0 測試](image/DG_Ring0x0_06.png)
 
 日常互動使用 `sudo ./agent.sh`。`sudo ./start.sh` 啟用背景調度，HTTP 提供唯讀監控入口。調度器對照由 `sudo ./decision.sh` 執行。
 
