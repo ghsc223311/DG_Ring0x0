@@ -10,6 +10,6 @@ export async function securityDiagnostics() {
     };
 }
 
-export async function securityAgent(task: string) {
-    return runAgent(await securityDiagnostics(), task);
+export async function securityAgent(task: string, signal?: AbortSignal) {
+    return runAgent(await securityDiagnostics(), task, signal, new Set(securityTools.map(t => t.name)));
 }

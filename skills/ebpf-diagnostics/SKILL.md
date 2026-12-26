@@ -11,11 +11,16 @@ description: 解释 get_ebpf_metrics 返回的调度等待、系统调用、内�
 
 - 以 status.scope、status.pid 和 kernelPathStatus 为准。system 表示全系统，target 表示指定进程。全系统排行不能归因到某个进程。指定 PID 后，systemWait、块设备延迟、全局内存与网络计数仍反映整个系统。
 - not_requested 表示全系统模式按设计跳过内部函数追踪。此时 kernelPaths=false 完全正常，无需报错或建议重编内核。
+- 全系统模式的 scheduling=null 和 targetWait=null 是预期行为。这两个字段仅对应目标 PID。全系统调度等待看每个窗口的 systemWait 和合并后的 combinedWait.system。
 - active 表示已启用嵌套追踪。nested 为空数组表示窗口内没有匹配记录。仅覆盖 read → vfs_read、write → vfs_write、futex → futex_wait。
 - unavailable 表示指定 PID 时内部函数追踪降级，基础调用统计仍可用。disabled 表示未选用 Syscall 模块，syscall_unavailable 表示该模块不可用。unknown 表示证据不足。
 - PARTIAL 时说明 limitations 中与问题有关的缺口。TARGET_EXIT 表示目标已退出。权限不足时报告权限问题。null 是无数据，零是观测值。unmatched 表示事件未配对，不能直接当作失败调用。
 
 ## 指标口径
+
+- get_ebpf_metrics 联合使用内核探针和 procfs。调度等待来自 eBPF；proc.cores[].busyPct 来自 /proc/stat 两次读数的差值，proc.runnableIncludingRunning 来自同文件的 procs_running 瞬时读数。目标 CPU 和 Top CPU 来自 /proc/PID/stat 差值。不能把这些全部归为探针直接测量。
+- get_cpu_usage 是独立的 Node.js os.cpus() 整机采样，与每核统计可能不同窗、不同口径。各自注明来源和时间，禁止将一个窗口的整机均值与另一窗口的每核峰值直接比较。TCP 计数为零只代表对应事件在窗口内未观测到，不能断言所有协议无流量。
+- count 大于零表示观察到等待样本。即使长等待占比为零，也只能说未观察到达到该阈值的等待，不能说没有排队或延迟。1024 µs 是 1.024 ms，禁止改写成精确的 1 ms。count 为零时占比未知。
 
 - monoMs 是单调时钟时间戳，intervalMs 是采样间隔。计数属于各自窗口。比较频率时用计数除以实际窗口秒数。不要把后采样的数据当作历史卡顿现场。
 - P50、P95、P99 是等待时间的分桶估计。minUs 含下界，maxExclusiveUs 不含上界，为 null 时只报下界。8192 到 16384 微秒应写成 [8.192, 16.384) 毫秒。跨窗口不能平均分位数。样本数过少要说明。

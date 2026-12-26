@@ -56,7 +56,8 @@ async function main() {
             try {
 
                 offered = false;
-                try { await supervisor.prompt(task); }
+                let answer: string;
+                try { answer = await supervisor.prompt(task); }
                 finally {
                     if (offered && stdin.isTTY) {
                         stdin.setRawMode(true);
@@ -66,7 +67,7 @@ async function main() {
 
                 console.log(
                     "\n[Supervisor]\n",
-                    supervisor.getLastAssistantText()
+                    answer
                 );
 
             } catch (error) {

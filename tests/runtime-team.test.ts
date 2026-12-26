@@ -5,9 +5,193 @@ import assert from "node:assert/strict";
 import type { AgentConfig } from "../src/core/runtime.js";
 import { policyCheck } from "../src/policy/guard.js";
 import { diagnose } from "../cmd/runtime/team.js";
-import { cpuDiagnostics } from "../src/agents/cpu.js";
+import { cpuAgentConfig, cpuDiagnostics, cpuManagementOverview, interactiveCpuTools, usesV2Cpu, v2CpuConfig } from "../src/agents/cpu.js";
+import { cgroupSummary } from "../src/core/cgroupOverview.js";
+import { InteractiveRequest, type Role } from "../src/core/interactiveRequest.js";
+import { recoverDiagnosis } from "../src/core/diagnosisRecovery.js";
 import { getEbpfMetrics } from "../src/tools/ebpf.js";
 import { processControls, totals } from "../src/tools/diagnostics.js";
+
+test("cgroup v1 recovery reads the end of a long mount table and preserves the management root", async t => {
+    const request = new InteractiveRequest();
+    t.after(() => request.close());
+    const mounts = Array.from({ length: 60 }, () => ({ controllers: ["misc"], target: "/unrelated" }));
+    mounts.push({ controllers: ["cpu", "cpuacct"], target: "/sys/fs/cgroup/cpu,cpuacct" });
+    const result = await request.delegate("cpu", { task: "cgroup" }, undefined, async () => {
+        throw recoverDiagnosis([
+            { role: "toolResult", toolName: "detect_cgroup", details: {
+                mode: "v1", mounts, management: { configuredRoot: "/managed", initialized: true, writable: false }
+            } },
+            { role: "toolResult", toolName: "list_cgroups", details: {
+                root: "/managed", initialized: true, groups: []
+            } }
+        ], new Set(["detect_cgroup", "list_cgroups"]), "诊断超时");
+    });
+    assert.equal(result.details.status, "partial");
+    const report = result.content[0].text;
+    assert.match(report, /v1 cpu 挂载 .*cpu,cpuacct/);
+    assert.match(report, /管理根 \/managed.*可写 否/);
+    assert.match(report, /直接子组数 0/);
+    assert.doesNotMatch(report, /unrelated|摘要已截短|\{"|RT 带宽可用/);
+    const answer = request.summary("detect_cgroup 确认 v1，list_cgroups 返回空子组。", true);
+    assert.match(answer, /部分结果/);
+    assert.doesNotMatch(answer, /管理根 \/managed/);
+    assert.match(request.summary("未收到汇总。"), /管理根 \/managed/);
+});
+
+test("cgroup capability summaries distinguish unavailable controllers, access and missing values", () => {
+    const v2 = cgroupSummary("get_cgroup_v2_cpu", { mounted: true, root: "/test", controllers: ["cpu"],
+        enabled: [], writable: true, cpu: { max: null, weight: "100" } })!;
+    assert.match(v2, /包含 cpu 是.*已启用 cpu 否/);
+    assert.match(v2, /未验证实际写入权限/);
+    assert.match(v2, /cpu.max.*未读取到.*cpu.weight.*100/);
+    assert.match(cgroupSummary("detect_cgroup", { mode: "hybrid", mounts: [] })!, /未在 v1/);
+    assert.match(cgroupSummary("get_cgroup_v2_cpu", { mounted: false })!, /未知/);
+});
+
+test("version-only CPU delegation reads local cgroup state without a nested model or performance sampling",
+    { skip: process.platform !== "linux" }, async t => {
+    const request = new InteractiveRequest();
+    t.after(() => request.close());
+    const result = await request.delegate("cpu", { task: "cgroup version" }, undefined,
+        (_, execution) => cpuManagementOverview("test", {} as never, execution));
+    assert.equal(result.details.status, "completed");
+    const text = result.content[0].text;
+    assert.match(text, await usesV2Cpu() ? /get_cgroup_v2_cpu/ : /detect_cgroup/);
+    assert.doesNotMatch(text, /get_cpu_usage|get_process_cgroup|get_load_average|trial_cgroup|limit_process|\{"|undefined/);
+});
+
+test("empty specialist answer preserves the eBPF scope, probe status and window evidence once", async t => {
+    const request = new InteractiveRequest();
+    t.after(() => request.close());
+    let calls = 0;
+    const run = async () => {
+        calls++;
+        throw recoverDiagnosis([
+            { role: "toolResult", toolName: "get_ebpf_metrics", details: {
+                code: "PARTIAL", limitations: ["network unavailable"],
+                status: { pid: 0, scope: "system", kernelPaths: false, kernelPathStatus: "not_requested",
+                    cpu: "active", memory: "active", io: "active", network: "unavailable", syscall: "active" },
+                samples: [{ intervalMs: 1001 }, { intervalMs: 999 }, { intervalMs: 1000 }]
+            } },
+            { role: "assistant", stopReason: "stop", content: [] }
+        ], new Set(["get_ebpf_metrics"]));
+    };
+    const result = await request.delegate("cpu", { task: "3 seconds" }, undefined, run);
+    assert.equal(result.details.status, "partial");
+    const text = result.content[0].text;
+    assert.match(text, /cpu=active.*memory=active.*io=active.*network=unavailable.*syscall=active/);
+    assert.match(text, /实际窗口 3/);
+    assert.match(text, /kernelPaths=false.*not_requested/);
+    assert.match(text, /scheduling=null/);
+    assert.match(request.summary("summary", true), /network unavailable/);
+    const repeated = await request.delegate("cpu", { task: "again", missingEvidence: "network" }, undefined, run);
+    assert.equal(repeated.details.status, "partial");
+    assert.equal(calls, 1);
+});
+
+test("length-limited cgroup analysis keeps readings and labels text without exposing thinking", () => {
+    const recovery = recoverDiagnosis([
+        { role: "toolResult", toolName: "detect_cgroup", details: { success: true, mode: "hybrid" } },
+        { role: "toolResult", toolName: "plan_cpu_backend", details: { capabilities: { cgroupV1: "read_only" } } },
+        { role: "assistant", stopReason: "length", content: [
+            { type: "thinking", thinking: "private" }, { type: "text", text: "fragment" }
+        ] }
+    ], new Set(["detect_cgroup", "plan_cpu_backend"]));
+    assert.equal(recovery.partial, true);
+    assert.match(recovery.message, /hybrid/);
+    assert.match(recovery.message, /read_only/);
+    assert.match(recovery.message, /已截断.*fragment/);
+    assert.doesNotMatch(recovery.message, /private/);
+});
+
+test("tool failures and excluded writes cannot become successful readings", () => {
+    const recovery = recoverDiagnosis([
+        { role: "toolResult", toolName: "get_ebpf_metrics", details: { code: "PERMISSION_DENIED" } },
+        { role: "toolResult", toolName: "detect_cgroup", isError: true, details: { code: "EIO" } },
+        { role: "toolResult", toolName: "set_cpu_quota", details: { success: true, snapshotId: "private" } },
+        { role: "assistant", stopReason: "error" }
+    ], new Set(["get_ebpf_metrics", "detect_cgroup"]));
+    assert.equal(recovery.partial, false);
+    assert.match(recovery.message, /PERMISSION_DENIED.*EIO/);
+    assert.doesNotMatch(recovery.message, /private|success/);
+    assert.equal(recoverDiagnosis([], new Set(), "模型请求中断").partial, false);
+});
+
+test("interactive requests share parallel and reworded delegations, never a later sample", async t => {
+    const first = new InteractiveRequest(), next = new InteractiveRequest();
+    t.after(() => { first.close(); next.close(); });
+    let calls = 0;
+    const sample = async () => "window " + ++calls;
+    for (const [task, count] of [["eBPF 全系统 3 秒", 3], ["检测 cgroup 和 CPU 管理能力", 5]] as const) {
+        const request = count === 3 ? first : next;
+        const results = await Promise.all(Array.from({ length: count }, (_, i) =>
+            request.delegate("cpu", { task: task + " " + i }, undefined, sample)));
+        assert.equal(results.filter(r => r.details.status === "completed").length, 1);
+        assert.equal(results.filter(r => r.details.status === "reused").length, count - 1);
+        assert.equal((await request.delegate("cpu", { task }, undefined, sample)).details.status, "reused");
+    }
+    assert.equal(calls, 2);
+});
+
+test("supplementary evidence must be explicit, distinct, once and read-only", async t => {
+    const request = new InteractiveRequest();
+    t.after(() => request.close());
+    await request.delegate("cpu", { task: "PID 42" }, undefined, async () => "first");
+    const same = await request.delegate("cpu", { task: " PID   42 ", missingEvidence: "确认" },
+        undefined, async () => "extra");
+    assert.equal(same.details.status, "reused");
+    const result = await request.delegate("cpu", { task: "亲和性", missingEvidence: "PID 42 的允许核心" },
+        undefined, async (_, execution) => {
+            assert.ok(execution.followUp);
+            for (const config of [await cpuAgentConfig(), await v2CpuConfig()]) {
+                const names = interactiveCpuTools(config.tools, execution).map(tool => tool.name);
+                assert.ok(names.includes("get_ebpf_metrics"));
+                assert.ok(!names.some(name => /^(set_|create_|attach_|detach_|remove_|limit_|trial_|snapshot_|restore_)/.test(name)));
+            }
+            return "second";
+        });
+    assert.equal(result.details.status, "completed");
+    assert.equal((await request.delegate("cpu", { task: "other", missingEvidence: "more" },
+        undefined, async () => "third")).details.status, "reused");
+});
+
+test("interactive limits bound both specialist executions and cached model loops", async t => {
+    const request = new InteractiveRequest();
+    t.after(() => request.close());
+    let calls = 0;
+    const run = (role: Role, task: string) => request.delegate(role, { task, missingEvidence: "missing" },
+        undefined, async () => String(++calls));
+    for (const role of ["cpu", "network", "security", "memory"] as const) await run(role, "first");
+    for (const role of ["cpu", "network", "security", "memory"] as const) await run(role, "second");
+    assert.equal(calls, 6);
+    assert.equal((await run("cpu", "again")).terminate, true);
+});
+
+test("confirmation and cleanup do not consume diagnostic time", async t => {
+    const request = new InteractiveRequest(40, 40);
+    t.after(() => request.close());
+    const result = await request.delegate("cpu", { task: "test" }, undefined, async (_, ctx) => {
+        await ctx.outsideDiagnosis(() => new Promise(resolve => setTimeout(resolve, 70)));
+        ctx.signal.throwIfAborted();
+        return "done";
+    });
+    assert.equal(result.details.status, "completed");
+    assert.equal(request.signal.aborted, false);
+});
+
+test("timeouts cancel pending work, failed diagnoses are not retried", async t => {
+    for (const total of [true, false]) {
+        const request = new InteractiveRequest(total ? 1000 : 20, total ? 20 : 1000);
+        t.after(() => request.close());
+        const result = await request.delegate("cpu", { task: "slow" }, undefined, (_, ctx) =>
+            new Promise<string>((_, reject) => ctx.signal.addEventListener("abort", () => reject(ctx.signal.reason))));
+        assert.equal(result.details.status, "failed");
+        assert.equal(request.signal.aborted, total);
+        if (!total) assert.equal((await request.delegate("cpu", { task: "retry", missingEvidence: "slow" },
+            undefined, async () => "unexpected")).details.status, "failed");
+    }
+});
 
 test("one-shot eBPF adds only the read-only CPU tool and its Skill", async () => {
     const normal = await cpuDiagnostics();
