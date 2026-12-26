@@ -1,6 +1,6 @@
 # DG_Ring0x0
 
-面向 openEuler 的資源管理 Agent，適用於 OS Competition 2026。Supervisor 委派 CPU、記憶體、網路及安全診斷，支援 cgroup v1 管理與 v2 CPU 診斷、短測及既有 PID 限時及持續配額，sched_ext 用於調度器試驗。
+面向 openEuler 的資源管理 Agent，適用於 OS Competition 2026，亦支援 WSL2 上的 Ubuntu 環境。Supervisor 委派 CPU、記憶體、網路及安全診斷，支援 cgroup v1 管理與 v2 CPU 診斷、短測及既有 PID 的限時與持續配額管理，並透過 sched_ext 進行調度器試驗。
 
 ## 系統流程圖
 
