@@ -39,6 +39,16 @@ function series(values: (string | number | null | undefined)[]) {
     return labels.length === 0 ? "未知" : new Set(labels).size === 1 ? labels[0] : labels.join(" → ");
 }
 
+export function coreAverages(samples: Window[]) {
+    const perCore = new Map(samples.map(s => [s, new Map(s.proc?.cores?.map(c => [c.cpu, c.busyPct]))]));
+    const ids = new Set(samples.flatMap(s => s.proc?.cores?.map(c => c.cpu) ?? []));
+    return Array.from(ids, id => ({ id, pct: mean(samples, s => perCore.get(s)?.get(id)) }));
+}
+
+export function coreReading(cores: ReturnType<typeof coreAverages>) {
+    return "每核平均 " + (cores.map(c => `CPU${c.id}=${percent(c.pct)}`).join("，") || "未知");
+}
+
 function scheduling(data: Report) {
     const { samples, status } = data;
     const n = samples.length;
@@ -46,9 +56,7 @@ function scheduling(data: Report) {
     const ms = samples.reduce((sum, s) => sum + s.intervalMs, 0);
     const aligned = samples.every(s => s.proc?.aligned);
     const cpu = mean(samples, s => s.proc?.target?.cpuPct);
-    const perCore = new Map(samples.map(s => [s, new Map(s.proc?.cores?.map(c => [c.cpu, c.busyPct]))]));
-    const ids = new Set(samples.flatMap(s => s.proc?.cores?.map(c => c.cpu) ?? []));
-    const cores = Array.from(ids, id => ({ id, pct: mean(samples, s => perCore.get(s)?.get(id)) }));
+    const cores = coreAverages(samples);
     const masks = samples.map(s => s.proc?.affinity);
     const uniform = n > 0 && masks.every(a => a?.complete && a.uniform);
     const allowed = masks.map(a => a?.leaderAllowedCpuList);
@@ -74,7 +82,7 @@ function scheduling(data: Report) {
         `亲和性（${uniform ? "各线程一致" : "仅主线程，其他线程不同或未完整覆盖"}）${series(allowed)}，主线程最近运行核 ${series(last)}`,
         `调度等待 ${waitReading(wait)}`,
         `抢占 ${count(preemptions)}，迁移 ${count(migrations)}`,
-        "每核平均 " + (cores.map(c => `CPU${c.id}=${percent(c.pct)}`).join("，") || "未知")
+        coreReading(cores)
     ];
     if (!aligned) readings.push("procfs 与 eBPF 窗口未对齐或缺失，不可直接关联。");
     return { readings, complete, cores, allowed, last, wait, cpu, preemptions, migrations, ms, start: data.targetStart };

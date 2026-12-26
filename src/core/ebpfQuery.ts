@@ -3,10 +3,25 @@ import { promisify } from "node:util";
 import { createInterface } from "node:readline";
 import { classify, collectorBinary, combinedWait, distribution, moduleNames, type Sample } from "./ebpf.js";
 import { createSampler, type ProcWindow } from "./ebpfSampler.js";
-import { analyzeSyscalls, describeCollector } from "./syscall.js";
+import { analyzeSyscalls, describeCollector, type CallStat } from "./syscall.js";
 import { explainSlowCall } from "./syscallErrors.js";
 
 const run = promisify(execFile);
+
+// Merge before ranking. Combining per-window top fives would lose less frequent calls.
+function mergeCalls(samples: Sample[]) {
+    const stats = new Map<number, CallStat>();
+    const windows = samples.flatMap(s => s.syscall ? [s.syscall] : []);
+    if (!windows.length) return null;
+    for (const window of windows) for (const entry of window.entries) {
+        const row = stats.get(entry.nr);
+        if (!row) stats.set(entry.nr, { ...entry });
+        else for (const key of ["calls", "errors", "slow", "restarts", "totalUs", "innerCalls", "innerUs"] as const)
+            row[key] += entry[key];
+    }
+    return { windows: windows.length, ...analyzeSyscalls({ ...windows[0], entries: [...stats.values()],
+        mapErrors: windows.reduce((n, w) => n + w.mapErrors, 0) }) };
+}
 
 export function reportCollector(output: string, pid: number, seconds: number, windows?: Map<number, ProcWindow>) {
     const frames = output.trim().split("\n").map(line => JSON.parse(line));
@@ -49,7 +64,9 @@ export function reportCollector(output: string, pid: number, seconds: number, wi
             } : null,
             workload: proc?.aligned ? classify(proc.target, row.intervalMs / 1000, cpu, row.memory, row.network) : null,
             systemWait: row.cpu ? distribution(row.cpu.wait) : null,
-            disk: row.io ? distribution(row.io.disk) : null, memory: row.memory, network: row.network,
+            disk: row.io ? { ...distribution(row.io.disk), requests: row.io.requests,
+                queueUs: row.io.queueUs, queueSamples: row.io.queueSamples } : null,
+            memory: row.memory, network: row.network,
             syscall: syscall ? {
                 ...analyzeSyscalls(syscall, wait?.p95?.minUs), mapErrors: syscall.mapErrors,
                 unmatched: syscall.unmatched, omitted: syscall.omitted, dropped: syscall.dropped
@@ -81,6 +98,8 @@ export function reportCollector(output: string, pid: number, seconds: number, wi
         cpuComplete: !exited && samples.length === seconds && status.cpu === "active" &&
             frames.every(f => f.event !== "sample" || (f.cpu && !f.cpu.mapErrors && !f.cpu.dropped && !f.cpu.omitted)),
         status, samples, slowest, limitations: [...limitations],
+        combinedDisk: combinedWait(native.flatMap(r => r.io ? [r.io.disk] : [])),
+        combinedSyscall: mergeCalls(native),
         combinedWait: {
             system: combinedWait(native.flatMap(r => r.cpu ? [r.cpu.wait] : [])),
             target: combinedWait(native.flatMap(r => r.cpu?.targetWait ? [r.cpu.targetWait] : []))

@@ -5,6 +5,7 @@ import { compare, parseProcess } from "../src/core/ebpfProc.js";
 import { analyzeSyscalls, describeCollector, type SyscallSample } from "../src/core/syscall.js";
 import { explainSlowCall } from "../src/core/syscallErrors.js";
 import { queryEbpf, reportCollector } from "../src/core/ebpfQuery.js";
+import { ebpfReport } from "../src/core/ebpfReport.js";
 import { policyCheck } from "../src/policy/guard.js";
 
 const syscall: SyscallSample = {
@@ -14,6 +15,31 @@ const syscall: SyscallSample = {
         { nr: 0, name: "read", calls: 8, errors: 0, restarts: 0, slow: 0, totalUs: 200, innerCalls: 8, innerUs: 150 }
     ]
 };
+
+test("system report merges histograms, rates and counters before rendering, and labels absent data", () => {
+    const header = { event: "status", pid: 0, kernelPaths: false, cpu: "active", io: "active",
+        network: "active", memory: "active", syscall: "active" };
+    const frames = [0, 1].map(i => {
+        const bins = Array(24).fill(0);
+        bins[i ? 14 : 5] = i ? 1 : 99;
+        return { event: "sample", monoMs: 1000 * (i + 1), intervalMs: 1000, cpu: { wait: bins },
+            io: { disk: bins, queueUs: 100, queueSamples: i ? 1 : 3 },
+            memory: { userFaults: 20, reclaims: 0, reclaimUs: 0, oomVictims: 0 },
+            network: { sendBytes: 10, receiveBytes: 11, retransmits: 0, rttUs: 5, rttSamples: 1 },
+            syscall: { ...syscall, scope: "system", kernelPaths: false,
+                entries: i ? [{ ...syscall.entries[1], calls: 90 }] : syscall.entries } };
+    });
+    const report = reportCollector([header, ...frames].map(row => JSON.stringify(row)).join("\n"), 0, 2);
+    const text = ebpfReport(report);
+    assert.match(text, /用户缺页 40，回收 0 次/);
+    assert.match(text, /请求 100，平均排队 50.0 µs.*P95 \[32,64\)/);
+    assert.match(text, /TCP 发送 20 B，接收 22 B，重传 0/);
+    assert.match(text, /完成 100，错误 1（1.00%）/);
+    assert.match(text, /read 98 次/);
+    report.samples[1].memory = null;
+    assert.match(ebpfReport(report), /用户缺页 未知/);
+    assert.doesNotMatch(text, /undefined|NaN/);
+});
 
 test("system sampling skips kernel paths by design; PID fallback retains syscall evidence", () => {
     function run(pid: number, kernelPaths: boolean, dropped = 0) {

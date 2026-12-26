@@ -2,6 +2,7 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { policyCheck } from "../policy/guard.js";
 import { queryEbpf } from "../core/ebpfQuery.js";
+import { ebpfReport } from "../core/ebpfReport.js";
 
 export const getEbpfMetrics = defineTool({
     name: "get_ebpf_metrics",
@@ -15,6 +16,7 @@ export const getEbpfMetrics = defineTool({
     execute: async (_id, params, signal) => {
         policyCheck("cpu", "get_ebpf_metrics");
         const data = await queryEbpf(params.pid, params.seconds, signal, params.includeTop === true);
-        return { content: [{ type: "text", text: JSON.stringify(data) }], details: data };
+        const text = "samples" in data ? ebpfReport(data) : JSON.stringify(data);
+        return { content: [{ type: "text", text }], details: data };
     }
 });

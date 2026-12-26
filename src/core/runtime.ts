@@ -1,4 +1,5 @@
 import { selectModel } from "./model.js";
+import { withContinuation } from "./continuation.js";
 import { recoverDiagnosis, type DiagnosisMessage } from "./diagnosisRecovery.js";
 
 import {
@@ -14,6 +15,7 @@ export interface AgentConfig {
     systemPrompt: string;
     tools: ToolDefinition[];
     isolated?: boolean;
+    onContinuation?: () => void;
 }
 
 export async function createRuntime(config: AgentConfig) {
@@ -35,6 +37,7 @@ export async function createRuntime(config: AgentConfig) {
         customTools: config.tools
     });
 
+    session.agent.streamFunction = withContinuation(session.agent.streamFunction, session.sessionId, config.onContinuation);
     console.log(`[Runtime] ${config.name} initialized`);
 
     return session;
@@ -75,7 +78,7 @@ export async function runAgent(
             const last = completed.at(-1);
             if (last?.role !== "assistant" || last.stopReason !== "stop" || !response)
                 throw recoverDiagnosis(completed, recoveryTools);
-        } else if (config.isolated) {
+        } else {
             const last = session.messages.at(-1);
             if (last?.role !== "assistant" || last.stopReason !== "stop" || !response) {
                 throw new Error(last?.role === "assistant" ? last.errorMessage ?? config.name + " returned no complete diagnosis" : config.name + " returned no diagnosis");

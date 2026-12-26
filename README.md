@@ -215,6 +215,10 @@ sudo ./agent.sh "分析 CPU、記憶體、網路和安全設定"
 sudo ./agent.sh
 ~~~
 
+Supervisor 和四個專家共用回答續寫機制。模型以 `length` 結束純文字時，系統最多再請求兩次，合計最長 45 秒，仍受原本的診斷時限約束。續寫可能產生額外的模型費用。續寫不提供工具，不重放委派或操作。未完成的工具參數不會執行。若無法得到完整解讀，介面會保留本輪已取得的唯讀證據。自動調度不採用經過續寫的決策。
+
+可在專案根目錄執行 `node --import tsx scripts/check-continuation.mjs`，以本機模擬模型驗證續寫和工具隔離。具備 eBPF 權限且已編譯採集器時，可另執行 `sudo node --import tsx scripts/check-ebpf-interactive.mjs`，檢查真實採樣與報告恢復。兩項測試都不需要外部模型金鑰。
+
 ## 按需啟用唯讀 eBPF 診斷
 
 在支援 BTF 的 Linux x86-64 上安裝編譯工具及 libbpf 開發套件，於專案根目錄執行

@@ -10,13 +10,15 @@ type Cpu = {
     targetMigrations?: number; targetRunUs?: number;
     cores?: { cpu: number; switches: number; targetRunUs?: number }[];
 };
-type Memory = { targetReclaimUs?: number };
-type Network = { targetSendBytes?: number; targetReceiveBytes?: number };
+type Memory = { userFaults?: number; reclaims?: number; reclaimUs?: number; oomVictims?: number;
+    targetFaults?: number; targetReclaimUs?: number };
+type Network = { sendBytes?: number; receiveBytes?: number; retransmits?: number; connectFailures?: number;
+    targetSendBytes?: number; targetReceiveBytes?: number };
 type Proc = ReturnType<typeof compare> & { aligned?: boolean };
 export type Sample = {
     event: "sample"; monoMs: number; intervalMs: number; omitted: number;
     cpu: (Cpu & { wait: number[]; targetWait?: number[] }) | null;
-    io: { disk: number[]; queueUs: number; queueSamples: number } | null;
+    io: { disk: number[]; requests?: number; queueUs: number; queueSamples: number } | null;
     memory: Memory | null;
     syscall?: SyscallSample | null;
     network: (Network & { rttUs: number; rttSamples: number; connectUs: number; connects: number }) | null;

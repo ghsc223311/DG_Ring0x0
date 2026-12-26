@@ -15,6 +15,7 @@ import { cgroupSummary } from "../core/cgroupOverview.js";
 import { IncompleteDiagnosis } from "../core/diagnosisRecovery.js";
 import { ScheduleHistory } from "../core/ebpfSchedule.js";
 import type { queryEbpf } from "../core/ebpfQuery.js";
+import { ebpfReport } from "../core/ebpfReport.js";
 
 const v2Skill = () => readFile(new URL("../../skills/cgroup-v2-cpu/SKILL.md", import.meta.url), "utf8");
 
@@ -75,7 +76,11 @@ export function diagnoseForegroundLatency(latencyMs: readonly number[]): Promise
 仅提供只读诊断，使用中文简要回答。`,
         tools: [getCpuUsage, getLoadAverage],
         isolated: true
-    }, `远端 clangd 代码补全连续响应缓慢，最近三个样本（ms）：${latencyMs.join(", ")}。请诊断是否有 CPU 争用的证据。`);
+    }, `远端 clangd 代码补全连续响应缓慢，最近三个样本（ms）：${latencyMs.join(", ")}。请诊断是否有 CPU 争用的证据。`,
+    undefined, new Set([getCpuUsage.name, getLoadAverage.name])).catch(error => {
+        if (error instanceof IncompleteDiagnosis && error.partial) return error.message;
+        throw error;
+    });
 }
 
 export async function cpuAgentConfig() {
@@ -163,18 +168,18 @@ export async function cpuAgent(task: string, confirm?: ConfirmLimit, execution?:
     const tools = interactiveCpuTools(config.tools, execution);
     // Ordinary delegations can also establish a baseline. Keep the full result in details.
     const probe = tools.indexOf(getEbpfMetrics);
-    if (history && probe >= 0) tools[probe] = {
+    if (probe >= 0) tools[probe] = {
         ...getEbpfMetrics,
         execute: async (...args) => {
             const result = await getEbpfMetrics.execute(...args);
             const data: Awaited<ReturnType<typeof queryEbpf>> = result.details;
-            if (result.isError || !("samples" in data) || data.status.scope !== "target") return result;
-            const scheduleReport = history.report(data, /对比|比较|上次|上一|基线|比較|對比|baseline|compare/i.test(task));
-            const content = !data.samples.some(s => s.proc?.topCpu !== undefined) &&
-                /调度等待|抢占|亲和性|調度等待|搶佔|親和性|affinity|preemption/i.test(task) &&
-                !/系统调用|系統呼叫|syscall|内核|内存|网络|磁盘|排行|逐秒|每秒|逐窗|切换|唤醒|慢调用|\bi\/?o\b|tcp|memory|network|disk/i.test(task)
-                ? [{ type: "text" as const, text: scheduleReport }] : result.content;
-            return { ...result, content, details: { ...data, scheduleReport } };
+            if (result.isError || !("samples" in data)) return result;
+            const scheduleReport = data.status.scope === "target" ?
+                history?.report(data, /对比|比较|上次|上一|基线|比較|對比|baseline|compare/i.test(task)) : undefined;
+            const details = { ...data, scheduleReport };
+            const text = ebpfReport(details);
+            execution.retainReport?.(text);
+            return { ...result, content: [{ type: "text" as const, text }], details };
         }
     };
     return runAgent({

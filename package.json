@@ -32,6 +32,7 @@
   "homepage": "https://github.com/ghsc223311/DG_Ring0x0#readme",
   "type": "module",
   "dependencies": {
+    "@earendil-works/pi-ai": "1.7.0",
     "@earendil-works/pi-coding-agent": "1.7.0",
     "dotenv": "^18.0.10",
     "typebox": "^1.4.7"

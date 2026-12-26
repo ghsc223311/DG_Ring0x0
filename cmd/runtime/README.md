@@ -24,7 +24,7 @@ npm run runtime -- --task "檢查目前主機資源瓶頸與安全設定"
 | Network | get_network_delta、get_socket_summary、get_tcp_stats |
 | Security | get_security_status、get_kernel_restrictions、get_runtime_controls |
 
-每輪都會啟動四個角色，模型會收到任務與上述量測資料。呼叫有費用。缺少工具結果的報告不採納，Supervisor 只整合成功者。查看 diagnosis_completed 的 reports、failed 和 summary。單次模式退出碼 0 表示完整，2 表示部分成功，1 表示失敗。互動模式 npm start 可按需委派四個角色。runtime 會從 skills/<角色>-diagnostics/SKILL.md 載入各自的指引，skill_loaded 事件列出可用工具。原有 cgroup-v1-cpu 供互動 CPU Agent 管控使用。
+每輪都會啟動四個角色，模型會收到任務與上述量測資料。呼叫和續寫有費用。缺少工具結果或模型解讀失敗的角色列入 `failed`，其已取得的唯讀證據仍可在 `reports` 查看。Supervisor 無法完成匯總時，`summary` 保留已有的專家報告。使用 `--ebpf` 時可在 `diagnosis_completed` 的 `result.measurements` 讀取本地採樣報告。單次模式退出碼 0 表示完整，2 表示部分成功，1 表示失敗。互動模式 npm start 可按需委派四個角色。runtime 會從 skills/<角色>-diagnostics/SKILL.md 載入各自的指引，skill_loaded 事件列出可用工具。原有 cgroup-v1-cpu 供互動 CPU Agent 管控使用。
 
 ## 接入 clangd 補全延遲
 

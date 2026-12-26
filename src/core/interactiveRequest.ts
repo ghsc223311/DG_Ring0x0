@@ -8,6 +8,7 @@ export interface Delegation {
 export interface Execution {
     signal: AbortSignal;
     followUp: boolean;
+    retainReport?(report: string): void;
     outsideDiagnosis<T>(action: () => Promise<T>): Promise<T>;
 }
 
@@ -47,6 +48,7 @@ interface Job {
 // One instance per user message, never shared across the interactive session.
 export class InteractiveRequest {
     private readonly jobs = new Map<Role, Job[]>();
+    private readonly evidence: string[] = [];
     private readonly deadline: Deadline;
     private attempts = 0;
     private executions = 0;
@@ -63,11 +65,14 @@ export class InteractiveRequest {
             jobs.filter(job => job.report && (!partialOnly || job.status === "partial"))
                 .map(job => {
                     const report = job.report!;
-                    if (partialOnly && job.sources?.some(source => reason.includes(source)))
+                    if (partialOnly && job.sources?.length &&
+                        job.sources.every(source => source.includes("cgroup") && reason.includes(source)))
                         return `[${role}] 部分结果（${report.split("\n", 1)[0]}）`;
                     return `[${role}] ${report}`;
                 }));
-        return [reason, ...reports].join("\n");
+        const answer = [reason, ...reports].join("\n");
+        const missing = this.evidence.filter(report => !answer.includes(report));
+        return [answer, ...missing].join("\n");
     }
 
     async delegate(role: Role, input: Delegation, signal: AbortSignal | undefined,
@@ -108,6 +113,7 @@ export class InteractiveRequest {
                 abort.throwIfAborted();
                 const report = await run(last ? `仅只读补采，缺少的证据：${missing}\n${task}` : task, {
                     signal: abort, followUp: !!last,
+                    retainReport: report => this.evidence.push(report),
                     outsideDiagnosis: action => this.deadline.pause(() => timer.pause(action))
                 });
                 abort.throwIfAborted();

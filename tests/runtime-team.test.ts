@@ -11,6 +11,53 @@ import { InteractiveRequest, type Role } from "../src/core/interactiveRequest.js
 import { recoverDiagnosis } from "../src/core/diagnosisRecovery.js";
 import { getEbpfMetrics } from "../src/tools/ebpf.js";
 import { processControls, totals } from "../src/tools/diagnostics.js";
+import { createAssistantMessageEventStream, getCurrentTools, normalizeContext, type AssistantMessage,
+    type Model, type Api } from "@earendil-works/pi-ai";
+import { withContinuation } from "../src/core/continuation.js";
+
+test("stream recovery preserves system rules and current evidence, removes old turns and withholds private blocks", async () => {
+    const context = normalizeContext({ systemPrompt: "policy", tools: [{ name: "measure", description: "test", parameters: {} }],
+        messages: [
+            { role: "user", content: "old".repeat(5000), timestamp: 1 },
+            { role: "user", content: "current", timestamp: 2 },
+            { role: "toolResult", toolCallId: "1", toolName: "measure", timestamp: 3, isError: false,
+                content: [{ type: "text", text: "observed=42" }], details: { secret: "private" } }
+        ] });
+    const seen: { text: string; tools: number; limit?: number }[] = [];
+    const run = withContinuation((_model, input, options) => {
+        seen.push({ text: JSON.stringify(input.messages), tools: getCurrentTools(input.messages).length, limit: options?.maxTokens });
+        const stream = createAssistantMessageEventStream();
+        stream.end({ role: "assistant", timestamp: 4, stopReason: seen.length === 1 ? "length" : "stop",
+            content: seen.length === 1 ? [{ type: "thinking", thinking: "private" }] :
+                [{ type: "text", text: "observed=42" }] } as AssistantMessage);
+        return stream;
+    }, "request");
+    const response = await run({ contextWindow: 4096, maxTokens: 512 } as Model<Api>, context, { sessionId: "request" });
+    assert.equal((await response.result()).stopReason, "stop");
+    assert.deepEqual(seen.map(s => s.tools), [1, 0]);
+    for (const call of seen) {
+        assert.match(call.text, /policy.*current.*observed=42/);
+        assert.doesNotMatch(call.text, /oldold/);
+        assert.equal(call.limit, 512);
+    }
+    assert.doesNotMatch(seen[1].text, /private/);
+});
+
+test("cancelled generation never starts a continuation", async () => {
+    const controller = new AbortController();
+    let calls = 0;
+    const run = withContinuation(() => {
+        calls++;
+        const stream = createAssistantMessageEventStream();
+        controller.abort();
+        stream.end({ role: "assistant", timestamp: 1, stopReason: "length", content: [] } as AssistantMessage);
+        return stream;
+    }, "cancel");
+    const result = await run({ contextWindow: 4096, maxTokens: 512 } as Model<Api>, normalizeContext({ messages: [] }),
+        { sessionId: "cancel", signal: controller.signal });
+    assert.equal((await result.result()).stopReason, "aborted");
+    assert.equal(calls, 1);
+});
 
 test("cgroup v1 recovery reads the end of a long mount table and preserves the management root", async t => {
     const request = new InteractiveRequest();
@@ -90,7 +137,7 @@ test("empty specialist answer preserves the eBPF scope, probe status and window 
     assert.equal(calls, 1);
 });
 
-test("length-limited cgroup analysis keeps readings and labels text without exposing thinking", () => {
+test("failed cgroup analysis retains readings without exposing thinking or unverified fragments", () => {
     const recovery = recoverDiagnosis([
         { role: "toolResult", toolName: "detect_cgroup", details: { success: true, mode: "hybrid" } },
         { role: "toolResult", toolName: "plan_cpu_backend", details: { capabilities: { cgroupV1: "read_only" } } },
@@ -101,8 +148,7 @@ test("length-limited cgroup analysis keeps readings and labels text without expo
     assert.equal(recovery.partial, true);
     assert.match(recovery.message, /hybrid/);
     assert.match(recovery.message, /read_only/);
-    assert.match(recovery.message, /已截断.*fragment/);
-    assert.doesNotMatch(recovery.message, /private/);
+    assert.doesNotMatch(recovery.message, /private|fragment|达到长度上限/);
 });
 
 test("tool failures and excluded writes cannot become successful readings", () => {
@@ -295,6 +341,34 @@ test("four parallel isolated roles, deduplicated delegation and partial failure"
 
 test("Supervisor cannot claim success without delegating", async () => {
     await assert.rejects(diagnose("check", () => {}, async () => "done"), /No specialist/);
+});
+
+test("one-shot diagnostics keep readings on double failure and never act on a continued decision",
+    { skip: process.platform !== "linux" }, async () => {
+    let fail = true;
+    const model = async (config: AgentConfig) => {
+        if (config.name === "Supervisor Agent") {
+            await config.tools[0].execute("team", { cpu: "cpu", memory: "memory", network: "network", security: "security" },
+                undefined, undefined, {} as never);
+            if (fail) throw new Error("provider unavailable");
+            config.onContinuation?.();
+            return "CHOICE=default";
+        }
+        for (const tool of config.tools) {
+            await tool.execute("test", {}, undefined, undefined, {} as never);
+            if (fail) throw new Error("provider unavailable");
+        }
+        return "ok";
+    };
+    const result = await diagnose("test", () => {}, model);
+    assert.equal(result.partial, true);
+    assert.equal(result.failed.length, 4);
+    assert.match(result.summary, /get_cpu_info/);
+    assert.match(result.summary, /get_memory_info/);
+    fail = false;
+    const decision = await diagnose("test", () => {}, model, { observations: "obs", instructions: "choose" });
+    assert.deepEqual(decision.failed, []);
+    assert.equal(decision.partial, true);
 });
 
 test("interactive Supervisor exposes all four delegation tools", async () => {

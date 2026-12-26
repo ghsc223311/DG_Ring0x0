@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { runAgent } from "../../src/core/runtime.js";
+import { recoverDiagnosis, type DiagnosisMessage } from "../../src/core/diagnosisRecovery.js";
 import { policyCheck } from "../../src/policy/guard.js";
 import { cpuDiagnostics } from "../../src/agents/cpu.js";
 import { memoryDiagnostics } from "../../src/agents/memory.js";
@@ -29,8 +30,14 @@ export async function diagnose(task: string, log: Log, run = runAgent, experimen
     const reports: Partial<Record<Role, string>> = {};
     const failed: Role[] = [];
     const ebpfIssues = new Set<string>();
+    const measurements: string[] = [];
+    // Automatic decisions require a single complete generation from every participant.
+    // A joined textual continuation may be displayed, but must not supply a control choice.
+    let continuedDecision = false;
+    const onContinuation = () => { if (experiment?.observations !== undefined) continuedDecision = true; };
 
     async function worker(role: Role, objective: string) {
+        const readings: DiagnosisMessage[] = [];
         try {
             signal?.throwIfAborted();
             policyCheck("supervisor", "delegate_" + role);
@@ -43,18 +50,20 @@ export async function diagnose(task: string, log: Log, run = runAgent, experimen
                 async execute(...args) {
                     signal?.throwIfAborted();
                     const result = await tool.execute(...args);
+                    readings.push({ role: "toolResult", toolName: tool.name, details: result.details, isError: result.isError });
                     signal?.throwIfAborted();
                     evidence.add(tool.name);
                     if (tool.name === "get_ebpf_metrics") {
                         const code = (result.details as { code?: string })?.code;
                         if (code !== "OK") ebpfIssues.add(code ?? "UNKNOWN");
+                        for (const part of result.content) if (part.type === "text") measurements.push(part.text);
                     }
                     log("tool_result", { role, tool: tool.name, data: result.details });
                     return result;
                 }
             }));
             const report = await run({
-                ...config, tools: scoped,
+                ...config, tools: scoped, onContinuation,
                 systemPrompt: config.systemPrompt + "\n必須逐一呼叫提供的唯讀工具，引用數據，用繁體中文在 150 字內回報。資料不足請明示。" + knowledge[role]
             }, experiment?.observations !== undefined ? objective + "\n先前採集的工作負載數據（與現在工具採樣時間不同）：" + experiment.observations : objective, signal);
             signal?.throwIfAborted();
@@ -63,6 +72,11 @@ export async function diagnose(task: string, log: Log, run = runAgent, experimen
             log("agent_completed", { role, report });
         } catch {
             if (signal?.aborted) return;
+            // Only the explicitly scoped read-only diagnostics above can populate this list.
+            if (readings.length) {
+                const local = recoverDiagnosis(readings, new Set(readings.map(m => m.toolName!)));
+                reports[role] = local.message;
+            }
             failed.push(role);
             log("agent_failed", { role });
         }
@@ -83,11 +97,19 @@ export async function diagnose(task: string, log: Log, run = runAgent, experimen
         }
     });
 
+    let fallback = false;
     const summary = await run({
-        name: "Supervisor Agent", isolated: true, tools: [delegate],
+        name: "Supervisor Agent", isolated: true, tools: [delegate], onContinuation,
         systemPrompt: "你是資源管控 Supervisor。先依據需求拆解四個角色的調查目標，必須呼叫一次 delegate_team。收到結果後用繁體中文整合報告，註明失敗角色，勿替其推測結果。" + knowledge.supervisor + (experiment?.instructions ?? "")
-    }, task, signal);
+    }, task, signal).catch(async error => {
+        signal?.throwIfAborted();
+        if (!batch) throw error;
+        await batch;
+        fallback = true;
+        return Object.entries(reports).map(([role, report]) => `[${role}] ${report}`).join("\n");
+    });
     signal?.throwIfAborted();
-    if (!batch || failed.length === roles.length) throw new Error("No specialist results");
-    return { summary, reports, failed, ...issues(), partial: failed.length > 0 || ebpfIssues.size > 0 };
+    if (!batch || !Object.keys(reports).length) throw new Error("No specialist results");
+    return { summary, reports, failed, ...issues(), ...(measurements.length && { measurements }),
+        partial: fallback || continuedDecision || failed.length > 0 || ebpfIssues.size > 0 };
 }
