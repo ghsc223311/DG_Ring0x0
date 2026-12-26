@@ -40,6 +40,7 @@ interface Job {
     task: string;
     result: Promise<string>;
     report?: string;
+    sources?: string[];
     status: "completed" | "partial" | "failed";
 }
 
@@ -59,7 +60,12 @@ export class InteractiveRequest {
     summary(reason: string, partialOnly = false) {
         const reports = [...this.jobs].flatMap(([role, jobs]) =>
             jobs.filter(job => job.report && (!partialOnly || job.status === "partial"))
-                .map(job => `[${role}] ${job.report}`));
+                .map(job => {
+                    const report = job.report!;
+                    if (partialOnly && job.sources?.some(source => reason.includes(source)))
+                        return `[${role}] 部分结果（${report.split("\n", 1)[0]}）`;
+                    return `[${role}] ${report}`;
+                }));
         return [reason, ...reports].join("\n");
     }
 
@@ -109,6 +115,7 @@ export class InteractiveRequest {
             }).catch(error => {
                 if (error instanceof IncompleteDiagnosis) {
                     job.status = error.partial ? "partial" : "failed";
+                    job.sources = error.sources;
                     return timer.controller.signal.aborted ? "专业 Agent 诊断超时。\n" + error.message : error.message;
                 }
                 job.status = "failed";

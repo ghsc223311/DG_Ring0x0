@@ -5,11 +5,61 @@ import assert from "node:assert/strict";
 import type { AgentConfig } from "../src/core/runtime.js";
 import { policyCheck } from "../src/policy/guard.js";
 import { diagnose } from "../cmd/runtime/team.js";
-import { cpuAgentConfig, cpuDiagnostics, interactiveCpuTools, v2CpuConfig } from "../src/agents/cpu.js";
+import { cpuAgentConfig, cpuDiagnostics, cpuManagementOverview, interactiveCpuTools, usesV2Cpu, v2CpuConfig } from "../src/agents/cpu.js";
+import { cgroupSummary } from "../src/core/cgroupOverview.js";
 import { InteractiveRequest, type Role } from "../src/core/interactiveRequest.js";
 import { recoverDiagnosis } from "../src/core/diagnosisRecovery.js";
 import { getEbpfMetrics } from "../src/tools/ebpf.js";
 import { processControls, totals } from "../src/tools/diagnostics.js";
+
+test("cgroup v1 recovery reads the end of a long mount table and preserves the management root", async t => {
+    const request = new InteractiveRequest();
+    t.after(() => request.close());
+    const mounts = Array.from({ length: 60 }, () => ({ controllers: ["misc"], target: "/unrelated" }));
+    mounts.push({ controllers: ["cpu", "cpuacct"], target: "/sys/fs/cgroup/cpu,cpuacct" });
+    const result = await request.delegate("cpu", { task: "cgroup" }, undefined, async () => {
+        throw recoverDiagnosis([
+            { role: "toolResult", toolName: "detect_cgroup", details: {
+                mode: "v1", mounts, management: { configuredRoot: "/managed", initialized: true, writable: false }
+            } },
+            { role: "toolResult", toolName: "list_cgroups", details: {
+                root: "/managed", initialized: true, groups: []
+            } }
+        ], new Set(["detect_cgroup", "list_cgroups"]), "诊断超时");
+    });
+    assert.equal(result.details.status, "partial");
+    const report = result.content[0].text;
+    assert.match(report, /v1 cpu 挂载 .*cpu,cpuacct/);
+    assert.match(report, /管理根 \/managed.*可写 否/);
+    assert.match(report, /直接子组数 0/);
+    assert.doesNotMatch(report, /unrelated|摘要已截短|\{"|RT 带宽可用/);
+    const answer = request.summary("detect_cgroup 确认 v1，list_cgroups 返回空子组。", true);
+    assert.match(answer, /部分结果/);
+    assert.doesNotMatch(answer, /管理根 \/managed/);
+    assert.match(request.summary("未收到汇总。"), /管理根 \/managed/);
+});
+
+test("cgroup capability summaries distinguish unavailable controllers, access and missing values", () => {
+    const v2 = cgroupSummary("get_cgroup_v2_cpu", { mounted: true, root: "/test", controllers: ["cpu"],
+        enabled: [], writable: true, cpu: { max: null, weight: "100" } })!;
+    assert.match(v2, /包含 cpu 是.*已启用 cpu 否/);
+    assert.match(v2, /未验证实际写入权限/);
+    assert.match(v2, /cpu.max.*未读取到.*cpu.weight.*100/);
+    assert.match(cgroupSummary("detect_cgroup", { mode: "hybrid", mounts: [] })!, /未在 v1/);
+    assert.match(cgroupSummary("get_cgroup_v2_cpu", { mounted: false })!, /未知/);
+});
+
+test("version-only CPU delegation reads local cgroup state without a nested model or performance sampling",
+    { skip: process.platform !== "linux" }, async t => {
+    const request = new InteractiveRequest();
+    t.after(() => request.close());
+    const result = await request.delegate("cpu", { task: "cgroup version" }, undefined,
+        (_, execution) => cpuManagementOverview("test", {} as never, execution));
+    assert.equal(result.details.status, "completed");
+    const text = result.content[0].text;
+    assert.match(text, await usesV2Cpu() ? /get_cgroup_v2_cpu/ : /detect_cgroup/);
+    assert.doesNotMatch(text, /get_cpu_usage|get_process_cgroup|get_load_average|trial_cgroup|limit_process|\{"|undefined/);
+});
 
 test("empty specialist answer preserves the eBPF scope, probe status and window evidence once", async t => {
     const request = new InteractiveRequest();

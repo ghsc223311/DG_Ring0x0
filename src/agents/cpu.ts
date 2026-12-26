@@ -10,6 +10,9 @@ import { runAgent } from "../core/runtime.js";
 import { cpuV2Tools, cpuTools, diagnosticCpuTools } from "../tools/registry.js";
 import { getCpuUsage, getLoadAverage } from "../tools/cpu.js";
 import { getEbpfMetrics } from "../tools/ebpf.js";
+import { detectCgroup, listCgroups } from "../tools/cgroup.js";
+import { cgroupSummary } from "../core/cgroupOverview.js";
+import { IncompleteDiagnosis } from "../core/diagnosisRecovery.js";
 
 const v2Skill = () => readFile(new URL("../../skills/cgroup-v2-cpu/SKILL.md", import.meta.url), "utf8");
 
@@ -17,6 +20,36 @@ export async function usesV2Cpu() {
     if (process.platform !== "linux") return false;
     const mounts = await readFile("/proc/self/mountinfo", "utf8");
     return unifiedMount(mounts) && !parseCpuMounts(mounts).length;
+}
+
+// A version/capability query needs no child model, PID scan or trial delegation.
+export async function cpuManagementOverview(id: string, context: Parameters<ToolDefinition["execute"]>[4],
+    execution: Execution) {
+    const signal = execution.signal;
+    const lines: string[] = [];
+    async function read(tool: ToolDefinition) {
+        signal.throwIfAborted();
+        const result = await tool.execute(id, {}, signal, undefined, context);
+        const data = result.details as Record<string, unknown>;
+        if (result.isError || data.success === false) throw new Error(`${tool.name} 查询失败（${data.code ?? "未知"}）`);
+        lines.push(`${tool.name}：${cgroupSummary(tool.name, data)}`);
+        return data;
+    }
+    if (await usesV2Cpu()) {
+        await read(getV2Cpu);
+    } else {
+        const data = await read(detectCgroup);
+        const management = data.management as { available?: boolean; initialized?: boolean } | undefined;
+        if (management?.available && management.initialized) {
+            try { await read(listCgroups); }
+            catch (error) {
+                signal.throwIfAborted();
+                throw new IncompleteDiagnosis(lines.join("\n") + "\n部分结果，" +
+                    (error instanceof Error ? error.message : "子组查询失败"), true, [detectCgroup.name]);
+            }
+        }
+    }
+    return lines.join("\n");
 }
 
 export async function v2CpuConfig(confirm?: ConfirmLimit) {

@@ -7,7 +7,7 @@ import { createRuntime } from "../core/runtime.js";
 import { policyCheck } from "../policy/guard.js";
 
 import type { ConfirmLimit } from "../tools/cgroupV2Pid.js";
-import { cpuAgent, diagnoseForegroundLatency, usesV2Cpu } from "./cpu.js";
+import { cpuAgent, cpuManagementOverview, diagnoseForegroundLatency, usesV2Cpu } from "./cpu.js";
 import { networkAgent } from "./network.js";
 import { securityAgent } from "./security.js";
 import { memoryAgent } from "./memory.js";
@@ -25,13 +25,19 @@ export async function createSupervisor(confirm?: ConfirmLimit) {
             name, label: role + " Agent", description,
             parameters: Type.Object({
                 task: Type.String({ minLength: 1 }),
+                ...(role === "cpu" && { cgroupOverview: Type.Optional(Type.Boolean({
+                    description: "仅查询 cgroup 版本、管理根和 CPU 管理能力时设为 true。指定 PID、子组、性能采样、试验或修改时不要使用。"
+                })) }),
                 missingEvidence: Type.Optional(Type.String({ minLength: 1, maxLength: 300,
                     description: "仅在首次报告返回后确需只读补采时填写，具体说明缺少的指标和原因。" }))
             }),
-            execute: async (_id, params, signal) => {
+            execute: async (id, params, signal, _update, context) => {
                 policyCheck("supervisor", name);
                 if (!current) throw new Error("没有正在处理的用户请求");
-                return current.delegate(role, params, signal, run);
+                const overview = role === "cpu" && params.cgroupOverview === true && !params.missingEvidence;
+                return current.delegate(role, params, signal, overview
+                    ? (_, execution) => cpuManagementOverview(id, context, execution)
+                    : run);
             }
         });
     }
@@ -61,8 +67,11 @@ DG_Ring0x0 是一个自适应的 Linux 资源管理框架。
 - Security Agent（本機核心防護與進程限制唯讀核對）
 
 Rules:
+- 只问 cgroup 版本或 CPU 管理能力时，调用 delegate_cpu 并传 cgroupOverview=true，按实测摘要回答，不增加负载、PID、调度器或默认配额查询。区分控制器挂载、项目能力和实际写权限。未实测不可声称 RT 接口可用。无受管子组不代表整机无限制。
+- 综合诊断只请求用户关心的维度。未经要求不追加进程排行、中断、PSI 等专项检查。保留工具给出的数据来源，不自行推测采集命令。
+- 每核使用率与可运行数来自 /proc/stat，进程占用来自 /proc/PID/stat，socket 汇总来自 /proc/net/sockstat。get_cpu_usage 用 os.cpus() 独立采样，不同窗口不能直接比较。1024 微秒是 1.024 毫秒。达到阈值的计数为零不能说没有调度等待。TCP 探针计数为零不能证明全网无流量。
 - 忠实转交用户问题，不自行增加排查范围、推测实现细节或附加用户未要求的限制。只读 eBPF 采样允许工具临时挂载并释放探针，禁止修改资源配置。用户明确禁止挂载时不要请求采样。
-- 区分模型报告未完成和采集失败。收到部分结果时引用已有实测，并指出缺口，不重试、不把缺失当零。全系统 scheduling=null 是预期行为，系统等待看 systemWait。kernelPathStatus=not_requested 表示未请求内部函数追踪。
+- 区分模型报告未完成和采集失败。收到部分结果时引用已有实测和工具名，并指出缺口，不粘贴 JSON、不重试、不把缺失当零。全系统 scheduling=null 是预期行为，系统等待看 systemWait。kernelPathStatus=not_requested 表示未请求内部函数追踪。
 - 每条用户请求对每个角色原则上只委派一次。首次完整传递所有相关目标、PID 和采样要求，不要拆成多个同角色任务。
 - 收到充分证据后立即汇总回答。不得改写任务重复确认。权限不足、功能不支持、设计上未采集或工具失败时直接说明限制，不重试。
 - 仅在首次报告确实缺少必要且可取得的指标，或用户明确要求再次采样时，允许一次只读补采。填写 missingEvidence，task 只写新增目标或第二个采样窗口。不得重复执行调整。

@@ -1,4 +1,5 @@
 import { moduleNames } from "./ebpf.js";
+import { cgroupSummary } from "./cgroupOverview.js";
 
 export type DiagnosisMessage = {
     role: string;
@@ -43,7 +44,17 @@ function ebpfSummary(data: Record<string, unknown>) {
 }
 
 export class IncompleteDiagnosis extends Error {
-    constructor(message: string, readonly partial: boolean) { super(message); }
+    constructor(message: string, readonly partial: boolean, readonly sources: string[] = []) { super(message); }
+}
+
+function cpuReading(name: string, data: Record<string, unknown>) {
+    switch (name) {
+        case "get_cpu_info": return `${data.model}，${data.logicalCores} 个逻辑核`;
+        case "get_cpu_usage": return `整机 ${data.usage}%（os.cpus()，${data.sampleMs} ms）`;
+        case "get_load_average": return `1、5、15 分钟负载 ${data.load1} / ${data.load5} / ${data.load15}`;
+        case "get_sched_ext_status": return `内核 ${data.kernelRelease}，支持状态 ${data.support}，运行状态 ${data.state}，调度器 ${data.scheduler ?? "未报告"}`;
+        default: return brief(data, 1200);
+    }
 }
 
 // Specialist sessions are new for each delegation. Never recover from the persistent Supervisor history.
@@ -54,6 +65,7 @@ export function recoverDiagnosis(messages: readonly DiagnosisMessage[], allowed:
     const cause = reason ?? (stop === "stop" ? "模型未返回正文" :
         stop === "length" ? "模型输出达到长度上限" : `模型未完成报告（${stop ?? "无最终回复"}）`);
     const results: string[] = [];
+    const sources = new Set<string>();
     const failures: string[] = [];
     let excluded = false;
     for (const m of messages) {
@@ -68,8 +80,10 @@ export function recoverDiagnosis(messages: readonly DiagnosisMessage[], allowed:
             failures.push(`${name}：${code}`);
             continue;
         }
-        const line = `${name}：${ebpf ? ebpfSummary(data) : brief(data, 1200)}`;
-        if (ebpf) results.unshift(line);
+        const group = cgroupSummary(name, data);
+        sources.add(name);
+        const line = `${name}：${ebpf ? ebpfSummary(data) : group ?? cpuReading(name, data)}`;
+        if (ebpf || group) results.unshift(line);
         else results.push(line);
     }
     const lines = [cause, results.length ? "部分结果，仅保留本次只读工具实测，分析未完成。" : "未取得可恢复的只读数据。"];
@@ -80,5 +94,5 @@ export function recoverDiagnosis(messages: readonly DiagnosisMessage[], allowed:
         const fragment = assistant.content.filter(c => c.type === "text").map(c => c.text).join("").trim();
         if (fragment) lines.push("模型片段（已截断，未经核实）：" + brief(fragment, 800));
     }
-    return new IncompleteDiagnosis(lines.join("\n"), results.length > 0);
+    return new IncompleteDiagnosis(lines.join("\n"), results.length > 0, [...sources]);
 }
