@@ -333,7 +333,7 @@ export async function registerCurrentAgent(projectDir?: string): Promise<{ regis
         try {
             ancestor = await maybeProcess(parentPid);
         } catch (error) {
-            // WSL Relay belongs to root. The v2 trial can only move its own worker.
+            // v2 user sessions can have a root relay or a non-dumpable systemd user manager.
             const e = error as NodeJS.ErrnoException;
             if (!["EACCES", "EPERM"].includes(errno(error)) ||
                 e.syscall !== "readlink" || e.path !== `/proc/${parentPid}/ns/pid`) throw error;
@@ -342,7 +342,14 @@ export async function registerCurrentAgent(projectDir?: string): Promise<{ regis
             if (parseCpuMounts(mounts).length || !mounts.includes(" - cgroup2 ")) throw error;
             const status = await fs.readFile(`/proc/${parentPid}/status`, "utf8");
             const uid = status.match(/^Uid:\s+(\d+)/m);
-            if (!uid || Number(uid[1]) === session.self.identity.uid) throw error;
+            if (!uid) throw error;
+            if (Number(uid[1]) === session.self.identity.uid) {
+                const group = await fs.readFile(`/proc/${parentPid}/cgroup`, "utf8");
+                const manager = `0::/user.slice/user-${uid[1]}.slice/user@${uid[1]}.service/init.scope`;
+                if (!/^PPid:\s+1$/m.test(status) || group.trim() !== manager) throw error;
+                console.warn("[Agent Protection] 到達 systemd 使用者管理器，停止向上追溯");
+                break;
+            }
             console.warn(`[Agent Protection] PID ${parentPid} 屬於其他帳號，無法讀取 namespace，停止向上追溯`);
             break;
         }

@@ -11,7 +11,7 @@ try {
         if (info.mounted && info.canTrial) {
             console.log(`[Cgroup v2] ${info.mode} 可進行隔離 CPU 短測 (canTrial=true)`);
         } else {
-            console.warn("[Cgroup v2] 唯讀診斷 (canTrial=false)", info.reason || "請檢查使用者委派設定");
+            console.warn("[Cgroup v2] 隔離短測不可用 (canTrial=false)，既有 PID 權限另查", info.reason || "請檢查使用者委派設定");
         }
         await import("./protect-agent.js");
     } else await withRootLifecycleLock(projectDir, async () => {

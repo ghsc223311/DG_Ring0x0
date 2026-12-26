@@ -110,13 +110,14 @@ test("cgroup v2 Skill and tools are scoped to the CPU agent", async () => {
     const config = await v2CpuConfig();
     assert.match(config.systemPrompt, /name: cgroup-v2-cpu/);
     const names = config.tools.map(t => t.name);
-    for (const name of ["detect_cgroup_v2", "get_cgroup_v2_cpu", "get_process_cgroup_v2", "trial_cgroup_v2_cpu"]) {
+    for (const name of ["detect_cgroup_v2", "get_cgroup_v2_cpu", "get_process_cgroup_v2", "trial_cgroup_v2_cpu",
+        "inspect_process_cpu_v2", "limit_process_cpu_v2", "list_process_limits_v2"]) {
         assert.ok(names.includes(name));
         policyCheck("cpu", name);
         assert.throws(() => policyCheck("network", name));
     }
     assert.ok(!names.includes("attach_process"));
-    assert.ok(!(await cpuDiagnostics()).tools.some(t => t.name === "trial_cgroup_v2_cpu"));
+    assert.ok(!(await cpuDiagnostics()).tools.some(t => ["trial_cgroup_v2_cpu", "limit_process_cpu_v2"].includes(t.name)));
 });
 
 test("cgroup v2 reads CPU counters, distinguishes missing limits and rejects unsafe parameters", async t => {
@@ -184,4 +185,75 @@ test("delegated v2 trial verifies the real worker and restores the private subtr
     await assert.rejects(stat(r.dir), { code: "ENOENT" });
     assert.equal(await readFile("/proc/self/cgroup", "utf8"), location);
     assert.equal(await readFile("/sys/fs/cgroup/cgroup.subtree_control", "utf8"), control);
+});
+
+test("v2 PID writes need interactive confirmation and bounded inputs", async () => {
+    const { limitPidV2 } = await import("../src/tools/cgroupV2Pid.js");
+    const params = { pid: process.pid, expectedStartTicks: "123", percent: 50, seconds: 2 };
+    const invoke = (tool: ReturnType<typeof limitPidV2>, overrides = {}) =>
+        tool.execute("test", { ...params, ...overrides }, undefined, undefined, {} as never);
+    await assert.rejects(invoke(limitPidV2()), /互動終端確認/);
+    const tool = limitPidV2(async () => assert.fail("unexpected approval prompt"));
+    for (const invalid of [{ percent: 0 }, { percent: 101 }, { seconds: 1 }, { seconds: 61 },
+        { seconds: 3.5 }, { expectedStartTicks: "../123" }]) {
+        await assert.rejects(invoke(tool, invalid), /Invalid PID limit/);
+    }
+});
+
+test("v2 PID quota affects only the existing worker after approval, then restores it",
+    { skip: process.env.DG_TEST_V2_PID !== "1", timeout: 30000 }, async t => {
+    const { spawn } = await import("node:child_process");
+    const { once } = await import("node:events");
+    const { stat } = await import("node:fs/promises");
+    const { v2CpuConfig } = await import("../src/agents/cpu.js");
+    assert.ok(process.env.DG_CGROUP_V2_ROOT, "run inside a private delegated service");
+    const child = spawn("/usr/bin/yes", [], { stdio: "ignore" });
+    const ended = once(child, "exit");
+    t.after(async () => { child.kill(); await ended; });
+    const pid = child.pid!;
+    let approve = false, prompts = 0;
+    const agent = await v2CpuConfig(async offer => {
+        assert.equal(offer.pid, pid);
+        assert.equal(offer.sudo, false);
+        prompts++;
+        return approve;
+    });
+    async function invoke(name: string, args: object) {
+        const tool = agent.tools.find(x => x.name === name)!;
+        return (await tool.execute("test", args as never, undefined, undefined, {} as never)).details as any;
+    }
+    const location = () => readFile("/proc/" + pid + "/cgroup", "utf8");
+    const before = await location();
+    const inspect = (pid: number) => invoke("inspect_process_cpu_v2", { pid });
+    const sample = await inspect(pid);
+    assert.equal(sample.name, "yes");
+    assert.ok(sample.cpuPct > 0 && sample.elapsedMs >= 990);
+    assert.equal(sample.limit.mode, "delegated");
+    assert.equal((await inspect(process.pid)).limit.mode, "blocked");
+    const limit = (expectedStartTicks = sample.startTicks) =>
+        invoke("limit_process_cpu_v2", { pid, expectedStartTicks, percent: 30, seconds: 3 });
+    await assert.rejects(limit("0"), /PID changed/);
+    assert.equal(prompts, 0);
+    assert.equal((await limit()).applied, false);
+    assert.equal(await location(), before);
+    approve = true;
+    const r = await limit();
+    assert.equal(prompts, 2);
+    assert.ok(r.ok && r.memberVerified && r.restored && r.removed, JSON.stringify(r));
+    assert.equal(r.cpuMax, "30000 100000");
+    assert.ok(r.cpuPct > 0 && r.cpuPct < 40 && r.throttled > 0);
+    assert.equal(await location(), before);
+    assert.equal(await readFile("/proc/self/cgroup", "utf8"), before);
+    const identity = { pid, expectedStartTicks: sample.startTicks };
+    const held = await invoke("limit_process_cpu_v2", { ...identity, mode: "hold", percent: 30, weight: 125 });
+    assert.ok(held.ok && held.active && !held.restored);
+    assert.equal(held.weight, 125);
+    assert.equal((await inspect(pid)).managedLimit, true);
+    const groups = (await invoke("list_process_limits_v2", {})).groups;
+    assert.ok(groups.some((g: any) => g.members.includes(pid) && g.max === "30000 100000"));
+    const released = await invoke("limit_process_cpu_v2", { ...identity, mode: "release" });
+    assert.ok(released.ok && released.restored && released.removed);
+    assert.equal(await location(), before);
+    await assert.rejects(stat(held.group), { code: "ENOENT" });
+    await assert.rejects(stat(r.group), { code: "ENOENT" });
 });

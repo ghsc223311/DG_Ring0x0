@@ -16,6 +16,8 @@ const permissions: Record<string, string[]> = {
         "detect_cgroup_v2",
         "get_cgroup_v2_cpu",
         "get_process_cgroup_v2",
+        "inspect_process_cpu_v2",
+        "limit_process_cpu_v2", "list_process_limits_v2",
         "trial_cgroup_v2_cpu",
         "detect_cgroup",
         "list_cgroups",

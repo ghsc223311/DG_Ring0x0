@@ -1,6 +1,6 @@
 # DG_Ring0x0
 
-面向 openEuler 的資源管理 Agent，適用於 OS Competition 2026。Supervisor 委派 CPU、記憶體、網路及安全診斷，支援 cgroup v1 管理與 v2 CPU 診斷及短測，sched_ext 用於調度器試驗。
+面向 openEuler 的資源管理 Agent，適用於 OS Competition 2026。Supervisor 委派 CPU、記憶體、網路及安全診斷，支援 cgroup v1 管理與 v2 CPU 診斷、短測及既有 PID 限時及持續配額，sched_ext 用於調度器試驗。
 
 ## 系統架構
 
@@ -55,6 +55,37 @@ curl -fsS http://127.0.0.1:8788/api/status
 | `get_cgroup_v2_cpu` | 讀取管理根的 cpu.max、cpu.weight、cpu.stat 和 cpu.pressure |
 | `get_process_cgroup_v2` | 查詢 PID 的統一階層歸屬 |
 | `trial_cgroup_v2_cpu` | 設定臨時子組配額和權重，回讀驗證，自建一秒測試進程，退出後移除子組 |
+| `inspect_process_cpu_v2` | 用一秒的進程 CPU 時間差計算單核用量，讀取 UID、啟動時間、原組配額和權重 |
+| `limit_process_cpu_v2` | 在終端確認後，設定限時或持續配額、權重，或解除限制 |
+| `list_process_limits_v2` | 查詢目前帳號建立的持續限額、成員、權重和限流次數 |
+
+#### 限制已在執行的 PID
+
+在 WSL 終端中，普通帳號的進程也可能位於 `/init.scope`。系統層和使用者委派區分屬不同分支，[核心要求遷移者有權寫入共同祖先的 cgroup.procs](https://docs.kernel.org/admin-guide/cgroup-v2.html#delegation-containment)。`canTrial=true` 只說明可以跑隔離短測。
+
+- **WSL 的 `/init.scope`**　使用普通帳號執行以下指令。首次使用時會透過 sudo 安裝 Python 3 工具至 `/usr/local/sbin/dg-cgroup-v2-pid`，由 root 持有，不修改 sudoers。版本不符時會提示安裝更新。每次操作都需經過 sudo 授權，勿用 sudo 啟動整個 Agent。
+- **已有手動委派**　若 PID 在 `DG_CGROUP_V2_ROOT` 內的子組且有遷入和遷回權限，直接執行 `./agent.sh`。持續限額要求原組為委派根的直接子組。指定委派時不會改走 sudo。
+- **唯讀或其他範圍**　`DG_CGROUP_V2_MODE=readonly`、其他帳號、root 進程、受保護 PID 和不符合條件的來源組只提供診斷。背景服務沒有此寫入工具。
+
+~~~bash
+./agent.sh --sudo
+~~~
+
+`--sudo` 只為專用工具取得授權，模型、Agent 和背景服務仍用普通帳號。也可分開執行 `./install.sh --install-pid-helper` 和 `./agent.sh`。不需要重啟背景服務。
+
+要持續限制某個 PID，可以依次輸入以下要求。
+
+- 「把 PID 12345 的 CPU 限在單核 30%，權重 125，直到我解除。」
+- 「列出現在由 DG 持續限制的進程。」
+- 「解除 PID 12345 的限額，移回原組。」
+
+持續模式會先量測兩秒再回報。退出 CLI 後仍保留限制，重新開啟 CLI 可解除。它不跨主機重啟。只有原始 PID、啟動時間、原組識別碼和成員相符時才會移回。若有其他成員，解除操作會停止並回報衝突。進程提前結束可能留下空組，請用查詢工具確認。
+
+在互動提示輸入「PID 12345 用量很高，用 cgroup 限制到單核 40%，測 10 秒後還原」，將 12345 換成現有 PID。CPU Agent 會先採樣，顯示 PID、名稱和提議的配額。輸入同一 PID 確認，按 Enter 取消。若系統要求密碼，只在 sudo 的終端提示輸入。
+
+未指定數值時，高用量進程預設提議單核 50%、10 秒。範圍為 1–100%、2–60 秒。配額只作用於新組，不改整個 `/init.scope`。工具以啟動時間核對身分，記錄 `cpu.max`、成員和限流次數。核對 `restored` 和 `removed` 確認移回及清理。測試期間新派生的子進程會繼承組別，若仍有成員，工具會嘗試解除限額並回報殘留路徑，不會殺掉其他進程。請避免對持續派生子進程的服務使用此短測。
+
+#### 隔離短測
 
 **安裝時會驗證 v2 寫入權限。** 使用平常執行 CLI 的帳號跑 `./install.sh`。在只有 v2 的主機上，安裝會嘗試一次 50% 單核、權重 100 的一秒短測，不呼叫模型。已安裝者直接執行以下命令，無需停止背景服務、重裝依賴或重填金鑰。
 

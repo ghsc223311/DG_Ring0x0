@@ -69,3 +69,18 @@ ENOENT: no such file or directory, open '/sys/kernel/sched_ext/enable_seq'
 這台 WSL 能採樣，也能進 CLI，但當時核心沒有提供調度試驗要讀的 `enable_seq`。v2 工具也需要獲得委派的可寫子目錄才能做配額短測。這次沒有驗證 WSL 的實際限流或 SCX 切換。
 
 > 下次看到 healthy，我會再看兩個地方。先開一次 ./agent.sh，確認進得去。再看 runtime.log 裡是 auto_ready 還是 auto_unavailable。
+
+
+## WSL 的 cgroup v2 Agent 工具不完整
+
+在wsl測試隃放fork boom , agent用不了cgroup , 問了一下ai , 說是因為cgroup v2 Agent 工具不完整  , 差inspect_process_cpu_v2 , limit_process_cpu_v2 , 遇到的 /init.scope 需要額外的系統授權，這是 [Linux 核心的委派限制](https://docs.kernel.org/admin-guide/cgroup-v2.html#delegation-containment) , 最新 v2 在wsl 上agent 并不能像v1一樣完全控制控制組 , 為了解決造這方案:
+
+加入了一些agent能用的cgroup tools : 
+`"inspect_process_cpu_v2", "limit_process_cpu_v2", "list_process_limits_v2"`
+
+因為agent的限權不是很夠: 所以目前的wsl只支持在./agent.sh上使用cli互動模式做cgroup控制 , 但在OpenEuler上是可以全部功能都可以用的。
+
+解決方案 :
+
+./start.sh 不會觸發背景自動調度 , 目前背景自動決策依賴 sched_ext , 所以要在runtime 加上 cgroup v1v2 的自動選擇自動調度  . 目前還沒有實現
+

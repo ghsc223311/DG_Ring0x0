@@ -1,3 +1,4 @@
+import type { ConfirmLimit } from "../tools/cgroupV2Pid.js";
 import { unifiedMount, getV2Cpu } from "../tools/cgroupV2.js";
 import { parseCpuMounts } from "../policy/cgroup-root.js";
 
@@ -9,10 +10,15 @@ import { getCpuUsage, getLoadAverage } from "../tools/cpu.js";
 
 const v2Skill = () => readFile(new URL("../../skills/cgroup-v2-cpu/SKILL.md", import.meta.url), "utf8");
 
-export async function v2CpuConfig() {
+export async function usesV2Cpu() {
+    const mounts = await readFile("/proc/self/mountinfo", "utf8");
+    return unifiedMount(mounts) && !parseCpuMounts(mounts).length;
+}
+
+export async function v2CpuConfig(confirm?: ConfirmLimit) {
     return {
-        name: "CPU Agent", tools: cpuV2Tools, isolated: true,
-        systemPrompt: "你是 CPU Agent，依照工具實測結果回報，未授權時只能讀取。\n" + await v2Skill()
+        name: "CPU Agent", tools: cpuV2Tools(confirm), isolated: true,
+        systemPrompt: "你是 CPU Agent，依照工具實測結果回報。可以提出調整方案，由終端確認後才能限制既有 PID。\n" + await v2Skill()
     };
 }
 
@@ -30,12 +36,11 @@ export function diagnoseForegroundLatency(latencyMs: readonly number[]): Promise
 }
 
 export async function cpuAgent(
-    task: string
+    task: string, confirm?: ConfirmLimit
 ): Promise<string> {
 
     console.log(`[CPU Agent] Task: ${task}`);
-    const mounts = await readFile("/proc/self/mountinfo", "utf8");
-    if (unifiedMount(mounts) && !parseCpuMounts(mounts).length) return runAgent(await v2CpuConfig(), task);
+    if (await usesV2Cpu()) return runAgent(await v2CpuConfig(confirm), task);
     const cgroupSkill = await readFile(cgroupSkillPath, "utf8");
 
     return runAgent({

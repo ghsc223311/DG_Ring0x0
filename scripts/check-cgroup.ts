@@ -1,4 +1,5 @@
 import { readFile, stat } from "node:fs/promises";
+import { pidHelperReady } from "../src/tools/cgroupV2Pid.js";
 import { parseCpuMounts } from "../src/policy/cgroup-root.js";
 import { inspectV2, trialCpu, unifiedMount } from "../src/tools/cgroupV2.js";
 
@@ -9,6 +10,9 @@ async function check() {
         return;
     }
     if (!unifiedMount(mounts)) throw Error("沒有 cgroup v2 統一掛載");
+    if (!process.env.DG_CGROUP_V2_ROOT && (process.env.DG_CGROUP_V2_MODE || "auto") === "auto")
+        console.log(await pidHelperReady() ? "[DG] /init.scope PID 限額工具已安裝，使用時需終端確認及 sudo。"
+            : "[DG] 若要限制 /init.scope 內自己的 PID，可使用 ./agent.sh --sudo");
     const info = await inspectV2();
     if (!info.mounted || !info.canTrial)
         throw Error(info.reason || "請檢查使用者委派、DG_CGROUP_V2_MODE 或 DG_CGROUP_V2_ROOT");
