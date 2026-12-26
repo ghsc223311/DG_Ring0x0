@@ -2,6 +2,7 @@
 import { Type } from "typebox";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 
+import { InteractiveRequest, type Execution, type Role } from "../core/interactiveRequest.js";
 import { createRuntime } from "../core/runtime.js";
 import { policyCheck } from "../policy/guard.js";
 
@@ -16,88 +17,30 @@ export function dispatchForegroundLatency(latencyMs: readonly number[]) {
     return diagnoseForegroundLatency(latencyMs);
 }
 
-const delegateCpu = (confirm?: ConfirmLimit) => defineTool({
-    name: "delegate_cpu",
-    label: "CPU Agent",
-
-    description: `
-将 eBPF、系统调用、内核函数耗时诊断、CPU 工作负载分析、CPU 资源使用情况分析
-及 CPU 资源管理相关任务委派给 CPU 智能体。
-    `,
-
-    parameters: Type.Object({
-        task: Type.String()
-    }),
-
-    execute: async (_id, params) => {
-
-        policyCheck("supervisor", "delegate_cpu");
-
-        console.log("[Supervisor] 正在向 CPU 智能体分派任务");
-
-        const result = await cpuAgent(params.task, confirm);
-
-        return {
-            content: [{
-                type: "text",
-                text: result
-            }],
-            details: {}
-        };
-    }
-});
-
-const delegateMemory = defineTool({
-    name: "delegate_memory",
-    label: "Memory Agent",
-
-    description: `
-将内存使用情况分析、内存压力识别
-及内存资源优化相关任务委派给内存智能体。
-    `,
-
-    parameters: Type.Object({
-        task: Type.String()
-    }),
-
-    execute: async (_id, params) => {
-
-        policyCheck("supervisor", "delegate_memory");
-
-        console.log("[Supervisor] 正在向 内存 智能体分派任务");
-
-        const result = await memoryAgent(params.task);
-
-        return {
-            content: [{
-                type: "text",
-                text: result
-            }],
-            details: {}
-        };
-    }
-});
-
-function delegateSpecialist(role: "network" | "security", description: string, agent: (task: string) => Promise<string>) {
-    const name = "delegate_" + role;
-    return defineTool({
-        name, label: role + " Agent", description,
-        parameters: Type.Object({ task: Type.String({ minLength: 1 }) }),
-        execute: async (_id, params) => {
-            policyCheck("supervisor", name);
-            const text = await agent(params.task);
-            return { content: [{ type: "text", text }], details: {} };
-        }
-    });
-}
-
 export async function createSupervisor(confirm?: ConfirmLimit) {
+    let current: InteractiveRequest | undefined;
+    function delegate(role: Role, description: string, run: (task: string, execution: Execution) => Promise<string>) {
+        const name = "delegate_" + role;
+        return defineTool({
+            name, label: role + " Agent", description,
+            parameters: Type.Object({
+                task: Type.String({ minLength: 1 }),
+                missingEvidence: Type.Optional(Type.String({ minLength: 1, maxLength: 300,
+                    description: "仅在首次报告返回后确需只读补采时填写，具体说明缺少的指标和原因。" }))
+            }),
+            execute: async (_id, params, signal) => {
+                policyCheck("supervisor", name);
+                if (!current) throw new Error("没有正在处理的用户请求");
+                return current.delegate(role, params, signal, run);
+            }
+        });
+    }
 
     const pidRules = await usesV2Cpu() ? `- 委派时保留用户提供的 PID、参数和限制。用户没有提供组名、步骤或恢复要求时，不要把它们当成前提。
 - 用户说某个 PID 用量高、想用 cgroup 调整时，原样转交 CPU Agent。v2 先用 inspect_process_cpu_v2 采样该 PID，根据原意通过 limit_process_cpu_v2 提出短测、持续配额或解除，并在终端询问本人。明确要求持续限制时委派 hold，解除时委派 release，列出现有限额委派 list_process_limits_v2。不要擅自把调整需求改写成仅诊断。用户只问查询、禁止操作时严格只读。
 - v2 的隔离短测权限与既有 PID 权限不同。所有操作以工具返回的确认、实测和恢复结果为准。`
         : "- 委派时完整传递目标 PID、测试组名、测试步骤和恢复要求。";
-    return createRuntime({
+    const session = await createRuntime({
         name: "Supervisor Agent",
 
         systemPrompt: `
@@ -118,6 +61,10 @@ DG_Ring0x0 是一个自适应的 Linux 资源管理框架。
 - Security Agent（本機核心防護與進程限制唯讀核對）
 
 Rules:
+- 每条用户请求对每个角色原则上只委派一次。首次完整传递所有相关目标、PID 和采样要求，不要拆成多个同角色任务。
+- 收到充分证据后立即汇总回答。不得改写任务重复确认。权限不足、功能不支持、设计上未采集或工具失败时直接说明限制，不重试。
+- 仅在首次报告确实缺少必要且可取得的指标，或用户明确要求再次采样时，允许一次只读补采。填写 missingEvidence，task 只写新增目标或第二个采样窗口。不得重复执行调整。
+- 本轮最多执行六次委派。收到已有结果或上限提示后直接回答，明确原采样范围，不将复用结果视为新采样。
 - 将资源分析任务委托给专业代理。
 - 将 eBPF、syscall、慢系统调用和内核函数耗时诊断委派给 CPU Agent，保留指定 PID 和采样时长。
 - 汇总诊断时保留专业 Agent 的采样范围、分位区间和不确定性。不可从分位数推算样本占比，不可凭 errno 或低等待确认或排除死锁。缺少证据不代表排除问题，不添加未经验证的原因或调控动作。
@@ -138,10 +85,41 @@ ${pidRules}
         `,
 
         tools: [
-            delegateCpu(confirm),
-            delegateMemory,
-            delegateSpecialist("network", "委派本機網路診斷", networkAgent),
-            delegateSpecialist("security", "委派本機安全設定檢查", securityAgent)
+            delegate("cpu", "委派 eBPF、系统调用、CPU 资源诊断与管理任务", (task, execution) =>
+                cpuAgent(task, confirm, execution)),
+            delegate("memory", "委派内存使用、压力及优化分析", (task, ctx) => memoryAgent(task, ctx.signal)),
+            delegate("network", "委派本機網路診斷", (task, ctx) => networkAgent(task, ctx.signal)),
+            delegate("security", "委派本機安全設定檢查", (task, ctx) => securityAgent(task, ctx.signal))
         ]
     });
+
+    return {
+        getActiveToolNames: () => session.getActiveToolNames(),
+        dispose: () => session.dispose(),
+        async prompt(task: string) {
+            if (current) throw new Error("上一条请求尚未结束");
+            const request = new InteractiveRequest();
+            current = request;
+            const abort = () => { void session.abort().catch(() => {}); };
+            request.signal.addEventListener("abort", abort, { once: true });
+            try {
+                await session.prompt(task);
+                if (request.signal.aborted) return request.summary("本次诊断超时。");
+                const last = session.messages.at(-1);
+                if (last?.role === "toolResult") return request.summary("已达到委派上限，以下为已完成的报告。");
+                if (last?.role !== "assistant" || last.stopReason !== "stop") {
+                    const error = last?.role === "assistant" ? last.errorMessage : undefined;
+                    return request.summary(error || "本次诊断未完整结束。");
+                }
+                return session.getLastAssistantText() || request.summary("未收到汇总。");
+            } catch (error) {
+                if (request.signal.aborted) return request.summary("本次诊断超时。");
+                throw error;
+            } finally {
+                request.signal.removeEventListener("abort", abort);
+                request.close();
+                current = undefined;
+            }
+        }
+    };
 }

@@ -1,4 +1,6 @@
 import type { ConfirmLimit } from "../tools/cgroupV2Pid.js";
+import type { Execution } from "../core/interactiveRequest.js";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { unifiedMount, getV2Cpu } from "../tools/cgroupV2.js";
 import { parseCpuMounts } from "../policy/cgroup-root.js";
 
@@ -88,10 +90,32 @@ ${cgroupSkill}
     };
 }
 
-export async function cpuAgent(task: string, confirm?: ConfirmLimit): Promise<string> {
+const readOnly = new Set([
+    ...diagnosticCpuTools.map(tool => tool.name), getEbpfMetrics.name, "plan_cpu_backend",
+    "detect_cgroup", "list_cgroups", "list_processes", "get_process_info", "get_process_cgroup",
+    "list_cgroup_processes", "get_cpu_period", "get_cpu_quota", "get_cpu_shares",
+    "get_cgroup_cpu_usage", "get_cgroup_cpu_stats", "detect_cgroup_v2", "get_cgroup_v2_cpu",
+    "get_process_cgroup_v2", "inspect_process_cpu_v2", "list_process_limits_v2"
+]);
+
+export function interactiveCpuTools(tools: ToolDefinition[], execution: Execution): ToolDefinition[] {
+    if (execution.followUp) return tools.filter(tool => readOnly.has(tool.name));
+    return tools.map(tool => readOnly.has(tool.name) ? tool : {
+        ...tool,
+        execute: (...args) => execution.outsideDiagnosis(() => tool.execute(...args))
+    });
+}
+
+export async function cpuAgent(task: string, confirm?: ConfirmLimit, execution?: Execution): Promise<string> {
     console.log(`[CPU Agent] Task: ${task}`);
     const config = await usesV2Cpu() ? await v2CpuConfig(confirm) : await cpuAgentConfig();
-    return runAgent(config, task);
+    if (!execution) return runAgent(config, task);
+    return runAgent({
+        ...config,
+        tools: interactiveCpuTools(config.tools, execution),
+        isolated: execution.followUp || ("isolated" in config && config.isolated),
+        systemPrompt: config.systemPrompt + (execution.followUp ? "\n本次仅限只读补采，禁止调整资源或执行试验。" : "")
+    }, task, execution.signal);
 }
 
 export async function cpuDiagnostics(withEbpf = false) {

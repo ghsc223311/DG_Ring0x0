@@ -10,6 +10,6 @@ export async function networkDiagnostics() {
     };
 }
 
-export async function networkAgent(task: string) {
-    return runAgent(await networkDiagnostics(), task);
+export async function networkAgent(task: string, signal?: AbortSignal) {
+    return runAgent(await networkDiagnostics(), task, signal);
 }

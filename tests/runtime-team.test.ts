@@ -5,9 +5,85 @@ import assert from "node:assert/strict";
 import type { AgentConfig } from "../src/core/runtime.js";
 import { policyCheck } from "../src/policy/guard.js";
 import { diagnose } from "../cmd/runtime/team.js";
-import { cpuDiagnostics } from "../src/agents/cpu.js";
+import { cpuAgentConfig, cpuDiagnostics, interactiveCpuTools, v2CpuConfig } from "../src/agents/cpu.js";
+import { InteractiveRequest, type Role } from "../src/core/interactiveRequest.js";
 import { getEbpfMetrics } from "../src/tools/ebpf.js";
 import { processControls, totals } from "../src/tools/diagnostics.js";
+
+test("interactive requests share parallel and reworded delegations, never a later sample", async t => {
+    const first = new InteractiveRequest(), next = new InteractiveRequest();
+    t.after(() => { first.close(); next.close(); });
+    let calls = 0;
+    const sample = async () => "window " + ++calls;
+    for (const [task, count] of [["eBPF 全系统 3 秒", 3], ["检测 cgroup 和 CPU 管理能力", 5]] as const) {
+        const request = count === 3 ? first : next;
+        const results = await Promise.all(Array.from({ length: count }, (_, i) =>
+            request.delegate("cpu", { task: task + " " + i }, undefined, sample)));
+        assert.equal(results.filter(r => r.details.status === "completed").length, 1);
+        assert.equal(results.filter(r => r.details.status === "reused").length, count - 1);
+        assert.equal((await request.delegate("cpu", { task }, undefined, sample)).details.status, "reused");
+    }
+    assert.equal(calls, 2);
+});
+
+test("supplementary evidence must be explicit, distinct, once and read-only", async t => {
+    const request = new InteractiveRequest();
+    t.after(() => request.close());
+    await request.delegate("cpu", { task: "PID 42" }, undefined, async () => "first");
+    const same = await request.delegate("cpu", { task: " PID   42 ", missingEvidence: "确认" },
+        undefined, async () => "extra");
+    assert.equal(same.details.status, "reused");
+    const result = await request.delegate("cpu", { task: "亲和性", missingEvidence: "PID 42 的允许核心" },
+        undefined, async (_, execution) => {
+            assert.ok(execution.followUp);
+            for (const config of [await cpuAgentConfig(), await v2CpuConfig()]) {
+                const names = interactiveCpuTools(config.tools, execution).map(tool => tool.name);
+                assert.ok(names.includes("get_ebpf_metrics"));
+                assert.ok(!names.some(name => /^(set_|create_|attach_|detach_|remove_|limit_|trial_|snapshot_|restore_)/.test(name)));
+            }
+            return "second";
+        });
+    assert.equal(result.details.status, "completed");
+    assert.equal((await request.delegate("cpu", { task: "other", missingEvidence: "more" },
+        undefined, async () => "third")).details.status, "reused");
+});
+
+test("interactive limits bound both specialist executions and cached model loops", async t => {
+    const request = new InteractiveRequest();
+    t.after(() => request.close());
+    let calls = 0;
+    const run = (role: Role, task: string) => request.delegate(role, { task, missingEvidence: "missing" },
+        undefined, async () => String(++calls));
+    for (const role of ["cpu", "network", "security", "memory"] as const) await run(role, "first");
+    for (const role of ["cpu", "network", "security", "memory"] as const) await run(role, "second");
+    assert.equal(calls, 6);
+    assert.equal((await run("cpu", "again")).terminate, true);
+});
+
+test("confirmation and cleanup do not consume diagnostic time", async t => {
+    const request = new InteractiveRequest(40, 40);
+    t.after(() => request.close());
+    const result = await request.delegate("cpu", { task: "test" }, undefined, async (_, ctx) => {
+        await ctx.outsideDiagnosis(() => new Promise(resolve => setTimeout(resolve, 70)));
+        ctx.signal.throwIfAborted();
+        return "done";
+    });
+    assert.equal(result.details.status, "completed");
+    assert.equal(request.signal.aborted, false);
+});
+
+test("timeouts cancel pending work, failed diagnoses are not retried", async t => {
+    for (const total of [true, false]) {
+        const request = new InteractiveRequest(total ? 1000 : 20, total ? 20 : 1000);
+        t.after(() => request.close());
+        const result = await request.delegate("cpu", { task: "slow" }, undefined, (_, ctx) =>
+            new Promise<string>((_, reject) => ctx.signal.addEventListener("abort", () => reject(ctx.signal.reason))));
+        assert.equal(result.details.status, "failed");
+        assert.equal(request.signal.aborted, total);
+        if (!total) assert.equal((await request.delegate("cpu", { task: "retry", missingEvidence: "slow" },
+            undefined, async () => "unexpected")).details.status, "failed");
+    }
+});
 
 test("one-shot eBPF adds only the read-only CPU tool and its Skill", async () => {
     const normal = await cpuDiagnostics();

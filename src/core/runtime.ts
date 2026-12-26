@@ -56,7 +56,7 @@ export async function runAgent(
         signal?.throwIfAborted();
 
         const response = session.getLastAssistantText();
-        if (config.isolated) {
+        if (config.isolated || signal) {
             const last = session.messages.at(-1);
             if (last?.role !== "assistant" || last.stopReason !== "stop" || !response) {
                 throw new Error(last?.role === "assistant" ? last.errorMessage ?? config.name + " returned no complete diagnosis" : config.name + " returned no diagnosis");
