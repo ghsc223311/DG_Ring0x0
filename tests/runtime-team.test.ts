@@ -14,6 +14,9 @@ test("one-shot eBPF adds only the read-only CPU tool and its Skill", async () =>
     const extended = await cpuDiagnostics(true);
     const names = normal.tools.map(t => t.name);
     assert.ok(!names.includes("get_ebpf_metrics"));
+    assert.doesNotMatch(normal.systemPrompt, /name: ebpf-diagnostics/);
+    assert.match(extended.systemPrompt, /name: ebpf-diagnostics/);
+    assert.ok(!names.some(name => ["trial_cgroup_v2_cpu", "limit_process_cpu_v2", "attach_process"].includes(name)));
     assert.deepEqual(extended.tools.map(t => t.name), [...names, "get_ebpf_metrics"]);
     assert.match(extended.systemPrompt, /ETIMEDOUT/);
     for (const role of ["memory", "network", "security", "supervisor"] as const)
@@ -158,6 +161,9 @@ test("cgroup v2 Skill and tools are scoped to the CPU agent", async () => {
     assert.equal(unifiedMount("1 0 0:1 / /sys/fs/cgroup rw - cgroup cgroup rw,cpu"), false);
     const config = await v2CpuConfig();
     assert.match(config.systemPrompt, /name: cgroup-v2-cpu/);
+    assert.match(config.systemPrompt, /name: ebpf-diagnostics/);
+    assert.doesNotMatch(config.systemPrompt, /name: cgroup-v1-cpu/);
+    assert.deepEqual(config.tools.filter(t => t.name === "get_ebpf_metrics"), [getEbpfMetrics]);
     const names = config.tools.map(t => t.name);
     for (const name of ["detect_cgroup_v2", "get_cgroup_v2_cpu", "get_process_cgroup_v2", "trial_cgroup_v2_cpu",
         "inspect_process_cpu_v2", "limit_process_cpu_v2", "list_process_limits_v2"]) {

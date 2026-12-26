@@ -83,4 +83,4 @@ export const diagnosticCpuTools = [getCpuInfo, getCpuUsage, getLoadAverage, getS
 import { detectV2, getV2Cpu, getV2Process, trialV2 } from "./cgroupV2.js";
 import { inspectPidV2, listLimitsV2, limitPidV2, type ConfirmLimit } from "./cgroupV2Pid.js";
 export const cpuV2Tools = (confirm?: ConfirmLimit) =>
-    [...diagnosticCpuTools, detectV2, getV2Cpu, getV2Process, trialV2, inspectPidV2, listLimitsV2, limitPidV2(confirm)];
+    [...diagnosticCpuTools, getEbpfMetrics, detectV2, getV2Cpu, getV2Process, trialV2, inspectPidV2, listLimitsV2, limitPidV2(confirm)];

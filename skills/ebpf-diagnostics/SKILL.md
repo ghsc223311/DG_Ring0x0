@@ -35,7 +35,8 @@ description: 解释 get_ebpf_metrics 返回的调度等待、系统调用、内�
 
 - 使用同一窗口中 aligned 为真的 proc.cores[].busyPct、proc.target.cpuPct 和调度等待交叉验证。aligned 为假时分开报告。lastCpu 只表示主线程最近运行的核心。scheduling.cores 是有切换记录的核心，targetRunUs 在切出时记账，可能跨窗口，不能据此反算 CPU 利用率。workload 仅为启发式提示。
 - affinity 是窗口末快照。leaderAllowedCpuList 是主线程有效允许集合。只有 complete 和 uniform 均为真才能将其用于所有已检查线程。集合受限不能说明一定由 taskset 设置。核对目标所在核心忙碌程度、其他核余量、抢占和等待后再讨论局部竞争。
-- 怀疑配额限流时可只读调用 get_process_cgroup。仅在目标线程归属一致、确认属于允许查询的管理根直接子组时，用 get_cgroup_cpu_stats 的 sampleMs 查询增量。无法确认时报告未知。报告独立采样窗口，区分 nr_throttled 与 throttled_time（纳秒），不能将组级限流归因到单个线程。禁止修改配额、移动进程或切换调度器。
+- 怀疑配额限流时只使用当前会话提供的只读工具。v1 可调用 get_process_cgroup，仅在目标线程归属一致、确认属于允许查询的管理根直接子组时，用 get_cgroup_cpu_stats 的 sampleMs 查询增量，区分 nr_throttled 与 throttled_time（纳秒）。
+- v2 可用 get_process_cgroup_v2 查询 PID 归属。get_cgroup_v2_cpu 读取管理根，不能用管理根统计推断目标子组的限流情况。区分 throttled_usec（微秒）与 v1 的纳秒值。工具缺失或归属无法确认时报告未知。注明独立采样窗口，不能将组级限流归因到单个线程。禁止修改配额、移动进程或切换调度器。
 
 ## 回复
 

@@ -12,14 +12,18 @@ import { getEbpfMetrics } from "../tools/ebpf.js";
 const v2Skill = () => readFile(new URL("../../skills/cgroup-v2-cpu/SKILL.md", import.meta.url), "utf8");
 
 export async function usesV2Cpu() {
+    if (process.platform !== "linux") return false;
     const mounts = await readFile("/proc/self/mountinfo", "utf8");
     return unifiedMount(mounts) && !parseCpuMounts(mounts).length;
 }
 
 export async function v2CpuConfig(confirm?: ConfirmLimit) {
+    const [cgroupSkill, ebpfSkill] = await Promise.all([v2Skill(), readFile(ebpfSkillPath, "utf8")]);
     return {
         name: "CPU Agent", tools: cpuV2Tools(confirm), isolated: true,
-        systemPrompt: "你是 CPU Agent，依照工具實測結果回報。可以提出調整方案，由終端確認後才能限制既有 PID。\n" + await v2Skill()
+        systemPrompt: "你是 CPU Agent，依照工具實測結果回報。可以提出調整方案，由終端確認後才能限制既有 PID。\n" +
+            "詢問 eBPF、系統呼叫或核心函式耗時時，使用 get_ebpf_metrics 並保留指定的 PID 和採樣秒數。只讀診斷不得執行限額或試驗。\n" +
+            cgroupSkill + "\n" + ebpfSkill
     };
 }
 
@@ -37,15 +41,11 @@ export function diagnoseForegroundLatency(latencyMs: readonly number[]): Promise
     }, `远端 clangd 代码补全连续响应缓慢，最近三个样本（ms）：${latencyMs.join(", ")}。请诊断是否有 CPU 争用的证据。`);
 }
 
-export async function cpuAgent(
-    task: string, confirm?: ConfirmLimit
-): Promise<string> {
-
-    console.log(`[CPU Agent] Task: ${task}`);
-    if (await usesV2Cpu()) return runAgent(await v2CpuConfig(confirm), task);
-    const cgroupSkill = await readFile(cgroupSkillPath, "utf8");
-
-    return runAgent({
+export async function cpuAgentConfig() {
+    const [cgroupSkill, ebpfSkill] = await Promise.all([
+        readFile(cgroupSkillPath, "utf8"), readFile(ebpfSkillPath, "utf8")
+    ]);
+    return {
         name: "CPU Agent",
 
         systemPrompt: `
@@ -88,18 +88,25 @@ ${cgroupSkill}
     };
 }
 
-export async function cpuAgent(task: string): Promise<string> {
+export async function cpuAgent(task: string, confirm?: ConfirmLimit): Promise<string> {
     console.log(`[CPU Agent] Task: ${task}`);
-    return runAgent(await cpuAgentConfig(), task);
+    const config = await usesV2Cpu() ? await v2CpuConfig(confirm) : await cpuAgentConfig();
+    return runAgent(config, task);
 }
 
 export async function cpuDiagnostics(withEbpf = false) {
-    const v2 = unifiedMount(await readFile("/proc/self/mountinfo", "utf8"));
+    const v2 = await usesV2Cpu();
     const skill = await readFile(new URL("../../skills/cpu-diagnostics/SKILL.md", import.meta.url), "utf8");
+    const tools = [
+        ...diagnosticCpuTools,
+        ...(v2 ? [getV2Cpu] : []),
+        ...(withEbpf ? [getEbpfMetrics] : [])
+    ];
     const extra = withEbpf ? "\n" + await readFile(ebpfSkillPath, "utf8") +
-        "\n此會話只使用列出的唯讀工具，無 cgroup 工具。依任務指定的 PID 與秒數採樣，未指定 PID 時用全系統模式。不可推測無法取得的數據。" : "";
+        "\n使用 get_ebpf_metrics 依任務指定的 PID 與秒數採樣，未指定 PID 時用全系統模式。不可推測無法取得的數據。" : "";
     return {
-        name: "CPU Agent", tools: v2 ? [...diagnosticCpuTools, getV2Cpu] : diagnosticCpuTools, isolated: true,
-        systemPrompt: "你是 CPU Agent，依據下列 Skill 用唯讀工具取得實測證據。用使用者語言簡明回答。\n" + skill + (v2 ? "\n背景僅可使用 get_cgroup_v2_cpu 讀取管理根，無寫入權限。\n" + await v2Skill() : "")
+        name: "CPU Agent", tools, isolated: true,
+        systemPrompt: "你是 CPU Agent，依據下列 Skill 用唯讀工具取得實測證據。用使用者語言簡明回答。\n" +
+            skill + (v2 ? "\n背景僅可使用 get_cgroup_v2_cpu 讀取管理根，無寫入權限。\n" + await v2Skill() : "") + extra
     };
 }
