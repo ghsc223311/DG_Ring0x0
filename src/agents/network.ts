@@ -11,5 +11,5 @@ export async function networkDiagnostics() {
 }
 
 export async function networkAgent(task: string, signal?: AbortSignal) {
-    return runAgent(await networkDiagnostics(), task, signal);
+    return runAgent(await networkDiagnostics(), task, signal, new Set(networkTools.map(t => t.name)));
 }

@@ -61,6 +61,8 @@ DG_Ring0x0 是一个自适应的 Linux 资源管理框架。
 - Security Agent（本機核心防護與進程限制唯讀核對）
 
 Rules:
+- 忠实转交用户问题，不自行增加排查范围、推测实现细节或附加用户未要求的限制。只读 eBPF 采样允许工具临时挂载并释放探针，禁止修改资源配置。用户明确禁止挂载时不要请求采样。
+- 区分模型报告未完成和采集失败。收到部分结果时引用已有实测，并指出缺口，不重试、不把缺失当零。全系统 scheduling=null 是预期行为，系统等待看 systemWait。kernelPathStatus=not_requested 表示未请求内部函数追踪。
 - 每条用户请求对每个角色原则上只委派一次。首次完整传递所有相关目标、PID 和采样要求，不要拆成多个同角色任务。
 - 收到充分证据后立即汇总回答。不得改写任务重复确认。权限不足、功能不支持、设计上未采集或工具失败时直接说明限制，不重试。
 - 仅在首次报告确实缺少必要且可取得的指标，或用户明确要求再次采样时，允许一次只读补采。填写 missingEvidence，task 只写新增目标或第二个采样窗口。不得重复执行调整。
@@ -106,14 +108,16 @@ ${pidRules}
                 await session.prompt(task);
                 if (request.signal.aborted) return request.summary("本次诊断超时。");
                 const last = session.messages.at(-1);
-                if (last?.role === "toolResult") return request.summary("已达到委派上限，以下为已完成的报告。");
+                if (request.exceededLimit) return request.summary("已达到委派上限，以下为已有的报告。");
                 if (last?.role !== "assistant" || last.stopReason !== "stop") {
-                    const error = last?.role === "assistant" ? last.errorMessage : undefined;
-                    return request.summary(error || "本次诊断未完整结束。");
+                    return request.summary("Supervisor 汇总未完成，以下为本次各专业 Agent 的返回。");
                 }
-                return session.getLastAssistantText() || request.summary("未收到汇总。");
+                const answer = session.getLastAssistantText();
+                return answer ? request.summary(answer, true) : request.summary("未收到汇总。");
             } catch (error) {
                 if (request.signal.aborted) return request.summary("本次诊断超时。");
+                const fallback = request.summary("");
+                if (fallback) return "Supervisor 汇总中断，以下为本次各专业 Agent 的返回。" + fallback;
                 throw error;
             } finally {
                 request.signal.removeEventListener("abort", abort);

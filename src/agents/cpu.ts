@@ -115,7 +115,7 @@ export async function cpuAgent(task: string, confirm?: ConfirmLimit, execution?:
         tools: interactiveCpuTools(config.tools, execution),
         isolated: execution.followUp || ("isolated" in config && config.isolated),
         systemPrompt: config.systemPrompt + (execution.followUp ? "\n本次仅限只读补采，禁止调整资源或执行试验。" : "")
-    }, task, execution.signal);
+    }, task, execution.signal, readOnly);
 }
 
 export async function cpuDiagnostics(withEbpf = false) {

@@ -13,5 +13,5 @@ export async function memoryDiagnostics() {
 }
 
 export async function memoryAgent(task: string, signal?: AbortSignal) {
-    return runAgent(await memoryDiagnostics(), task, signal);
+    return runAgent(await memoryDiagnostics(), task, signal, new Set(memoryTools.map(t => t.name)));
 }

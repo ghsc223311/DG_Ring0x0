@@ -7,8 +7,66 @@ import { policyCheck } from "../src/policy/guard.js";
 import { diagnose } from "../cmd/runtime/team.js";
 import { cpuAgentConfig, cpuDiagnostics, interactiveCpuTools, v2CpuConfig } from "../src/agents/cpu.js";
 import { InteractiveRequest, type Role } from "../src/core/interactiveRequest.js";
+import { recoverDiagnosis } from "../src/core/diagnosisRecovery.js";
 import { getEbpfMetrics } from "../src/tools/ebpf.js";
 import { processControls, totals } from "../src/tools/diagnostics.js";
+
+test("empty specialist answer preserves the eBPF scope, probe status and window evidence once", async t => {
+    const request = new InteractiveRequest();
+    t.after(() => request.close());
+    let calls = 0;
+    const run = async () => {
+        calls++;
+        throw recoverDiagnosis([
+            { role: "toolResult", toolName: "get_ebpf_metrics", details: {
+                code: "PARTIAL", limitations: ["network unavailable"],
+                status: { pid: 0, scope: "system", kernelPaths: false, kernelPathStatus: "not_requested",
+                    cpu: "active", memory: "active", io: "active", network: "unavailable", syscall: "active" },
+                samples: [{ intervalMs: 1001 }, { intervalMs: 999 }, { intervalMs: 1000 }]
+            } },
+            { role: "assistant", stopReason: "stop", content: [] }
+        ], new Set(["get_ebpf_metrics"]));
+    };
+    const result = await request.delegate("cpu", { task: "3 seconds" }, undefined, run);
+    assert.equal(result.details.status, "partial");
+    const text = result.content[0].text;
+    assert.match(text, /cpu=active.*memory=active.*io=active.*network=unavailable.*syscall=active/);
+    assert.match(text, /实际窗口 3/);
+    assert.match(text, /kernelPaths=false.*not_requested/);
+    assert.match(text, /scheduling=null/);
+    assert.match(request.summary("summary", true), /network unavailable/);
+    const repeated = await request.delegate("cpu", { task: "again", missingEvidence: "network" }, undefined, run);
+    assert.equal(repeated.details.status, "partial");
+    assert.equal(calls, 1);
+});
+
+test("length-limited cgroup analysis keeps readings and labels text without exposing thinking", () => {
+    const recovery = recoverDiagnosis([
+        { role: "toolResult", toolName: "detect_cgroup", details: { success: true, mode: "hybrid" } },
+        { role: "toolResult", toolName: "plan_cpu_backend", details: { capabilities: { cgroupV1: "read_only" } } },
+        { role: "assistant", stopReason: "length", content: [
+            { type: "thinking", thinking: "private" }, { type: "text", text: "fragment" }
+        ] }
+    ], new Set(["detect_cgroup", "plan_cpu_backend"]));
+    assert.equal(recovery.partial, true);
+    assert.match(recovery.message, /hybrid/);
+    assert.match(recovery.message, /read_only/);
+    assert.match(recovery.message, /已截断.*fragment/);
+    assert.doesNotMatch(recovery.message, /private/);
+});
+
+test("tool failures and excluded writes cannot become successful readings", () => {
+    const recovery = recoverDiagnosis([
+        { role: "toolResult", toolName: "get_ebpf_metrics", details: { code: "PERMISSION_DENIED" } },
+        { role: "toolResult", toolName: "detect_cgroup", isError: true, details: { code: "EIO" } },
+        { role: "toolResult", toolName: "set_cpu_quota", details: { success: true, snapshotId: "private" } },
+        { role: "assistant", stopReason: "error" }
+    ], new Set(["get_ebpf_metrics", "detect_cgroup"]));
+    assert.equal(recovery.partial, false);
+    assert.match(recovery.message, /PERMISSION_DENIED.*EIO/);
+    assert.doesNotMatch(recovery.message, /private|success/);
+    assert.equal(recoverDiagnosis([], new Set(), "模型请求中断").partial, false);
+});
 
 test("interactive requests share parallel and reworded delegations, never a later sample", async t => {
     const first = new InteractiveRequest(), next = new InteractiveRequest();

@@ -1,3 +1,5 @@
+import { IncompleteDiagnosis } from "./diagnosisRecovery.js";
+
 export type Role = "cpu" | "memory" | "network" | "security";
 export interface Delegation {
     task: string;
@@ -38,7 +40,7 @@ interface Job {
     task: string;
     result: Promise<string>;
     report?: string;
-    failed?: boolean;
+    status: "completed" | "partial" | "failed";
 }
 
 // One instance per user message, never shared across the interactive session.
@@ -52,10 +54,12 @@ export class InteractiveRequest {
         this.deadline = new Deadline(totalMs, "本次诊断超时");
     }
     get signal() { return this.deadline.controller.signal; }
+    get exceededLimit() { return this.attempts > 8; }
     close() { this.deadline.stop(); }
-    summary(reason: string) {
+    summary(reason: string, partialOnly = false) {
         const reports = [...this.jobs].flatMap(([role, jobs]) =>
-            jobs.filter(job => job.report).map(job => `[${role}] ${job.report}`));
+            jobs.filter(job => job.report && (!partialOnly || job.status === "partial"))
+                .map(job => `[${role}] ${job.report}`));
         return [reason, ...reports].join("\n");
     }
 
@@ -67,7 +71,8 @@ export class InteractiveRequest {
             content: [{ type: "text" as const, text }], details: { role, status }, terminate
         });
         // Bound even repeated cache hits. Keep the completed reports for the CLI.
-        if (++this.attempts > 8) {
+        this.attempts++;
+        if (this.exceededLimit) {
             return reply(this.summary("已达到委派请求上限，以下为已完成的报告。"), "limit", true);
         }
         const task = input.task.trim();
@@ -77,20 +82,20 @@ export class InteractiveRequest {
         const last = jobs.at(-1);
         const missing = input.missingEvidence?.trim();
         const same = jobs.find(job => job.key === key);
-        const canSupplement = missing && last?.report && !last.failed && !same &&
+        const canSupplement = missing && last?.report && last.status === "completed" && !same &&
             jobs.length === 1 && this.executions < 6;
         if (last && !canSupplement) {
             const job = same ?? last;
             const report = await job.result;
             return reply(`未重复执行。已有任务「${job.task}」的结果如下，仅覆盖原任务范围。请汇总已有证据并说明局限。\n${report}`,
-                job.failed ? "failed" : "reused");
+                job.status === "completed" ? "reused" : job.status);
         }
         if (this.executions >= 6) return reply("已达到执行上限，请汇总已有结果。", "limit");
 
         const timer = new Deadline(this.agentMs, "专业 Agent 诊断超时");
         const abort = AbortSignal.any([this.signal, timer.controller.signal, ...(signal ? [signal] : [])]);
         const job: Job = {
-            key, task,
+            key, task, status: "completed",
             // Publish the in-flight promise before invoking any specialist.
             result: Promise.resolve().then(async () => {
                 abort.throwIfAborted();
@@ -102,7 +107,11 @@ export class InteractiveRequest {
                 if (!report.trim()) throw new Error("未取得有效报告");
                 return report;
             }).catch(error => {
-                job.failed = true;
+                if (error instanceof IncompleteDiagnosis) {
+                    job.status = error.partial ? "partial" : "failed";
+                    return timer.controller.signal.aborted ? "专业 Agent 诊断超时。\n" + error.message : error.message;
+                }
+                job.status = "failed";
                 return timer.controller.signal.aborted ? "专业 Agent 诊断超时，停止重试。" :
                     `专业 Agent 执行失败，停止重试。\n${error instanceof Error ? error.message : "未取得报告"}`;
             }).finally(() => timer.stop())
@@ -111,6 +120,6 @@ export class InteractiveRequest {
         jobs.push(job);
         this.jobs.set(role, jobs);
         job.report = await job.result;
-        return reply(job.report, job.failed ? "failed" : "completed");
+        return reply(job.report, job.status);
     }
 }
