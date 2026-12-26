@@ -3,3 +3,4 @@
 node_modules/
 .dg-runtime/
 tests/
+run/

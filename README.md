@@ -27,11 +27,29 @@ curl -fsS http://127.0.0.1:8788/api/status
 
 安裝會以 npm ci 按鎖檔重建 node_modules 並檢查型別，保留現有 .env。重新安裝前先停止服務和互動 CLI。HTTP 只監聽本機。預設啟用背景調度，持續 CPU 爭用會觸發模型呼叫並可能短暫切換全機調度器。可用 `./start.sh --port 18888`，重啟沿用埠號。日誌在 `.dg-runtime/runtime.log`，下次啟動會替換。status 退出碼 0、1、3 分別代表正常、健康檢查失敗、未運行。
 
+### 模型與 API 接口
+
+`./install.sh` 在互動終端提供設定選單，按 Enter 沿用現有設定。首次安裝從 `.env.example` 建立 `.env`，保留已有檔案。自動安裝可用 `./install.sh --skip-model`。隨時執行 `./setting.sh` 更換模型，不需重新安裝。
+
+~~~sh
+./setting.sh --show                  # 顯示目前模型，不顯示金鑰
+./setting.sh --providers             # PI 可用的供應商名稱
+./setting.sh --list anthropic         # 列出該供應商的模型 ID
+./setting.sh --use provider/model-id  # 替換成上面列出的完整名稱
+./setting.sh --custom https://example.com/v1 model-id
+./setting.sh --reset                 # 清除專案模型設定及專用金鑰，恢復 PI
+~~~
+
+- PI 模型可隱藏輸入 API Key，留空則使用該供應商的 PI 憑證或環境變數。切換會替換上一次的專案專用金鑰。
+- 自訂接口使用 OpenAI Chat Completions，填 Base URL、模型 ID 和獨立金鑰。遠端限 HTTPS，本機可用 HTTP。模型須支援串流和工具呼叫。PI 供應商模板 `config/openai-compatible.json` 預設採用 32K 上下文及 4096 輸出上限，請先確認接口能力。請只使用可信接口，模型會收到診斷資料。
+- 設定保存在專案根目錄 `.dg-model.env`，權限 600，使用明文並由 Git 忽略。請勿分享。設定時只做本機檢查，不驗證遠端金鑰及額度。
+- 專案設定優先於 PI，適用於 CLI、背景服務和決策測試。已啟動的 CLI 請重新開啟。背景服務會在建立新 Agent 時讀取設定，建議等本輪結束再切換，並執行 `./restart.sh`。獨立的 `npm run pi` 仍由 PI 管理。
+
 ### 背景調度
 
 **執行 `./start.sh` 就能啟動背景監控與自動調度，無需另開 `./agent.sh`。** Runtime 常駐採樣，必要時才透過 Linux 核心的 `sched_ext` 框架載入 `scx_rusty` 調度器。平時看到 `auto.phase` 為 `watching`、核心狀態為 `disabled`，表示服務正在監控，主機使用預設調度器。
 
-啟動前請在 `.env` 設定模型金鑰，透過 `npm run pi` 的 `/model` 選擇模型。自動調度需要核心支援 `sched_ext` 和全量切換，服務帳號須有載入調度器的權限。Runtime 會搜尋 `scx_rusty`，也可在 `.env` 用 `SCX_BINARY` 指定其絕對路徑。若只需要監控，設定 `DG_AUTO_SCX=0` 後執行 `./restart.sh`。
+啟動前請用 `./setting.sh` 設定模型或沿用 PI 憑證。自動調度需要核心支援 `sched_ext` 和全量切換，服務帳號須有載入調度器的權限。Runtime 會搜尋 `scx_rusty`，也可在 `.env` 用 `SCX_BINARY` 指定其絕對路徑。若只需要監控，設定 `DG_AUTO_SCX=0` 後執行 `./restart.sh`。
 
 #### 觸發、驗證與回滾
 
@@ -75,7 +93,7 @@ grep '"event":"auto_' .dg-runtime/runtime.log | tail -n 15
 
 ### 使用 Agent
 
-在 `.env` 設定模型 API 金鑰，例如 `DEEPSEEK_API_KEY`。執行 `npm run pi` 並以 `/model` 選擇模型，按 Ctrl+S 儲存預設模型。退出後使用以下入口。互動模式沿用原 cgroup 初始化，需要對應權限。一次性任務會讓四個專家進行唯讀診斷，會使用模型額度。詳見 [Runtime](cmd/runtime/README.md)。
+模型設定見上方「模型與 API 接口」。互動模式沿用原 cgroup 初始化，需要對應權限。一次性任務會讓四個專家進行唯讀診斷，會使用模型額度。詳見 [Runtime](cmd/runtime/README.md)。
 
 ~~~sh
 ./agent.sh "分析 CPU、記憶體、網路和安全設定"
