@@ -71,3 +71,33 @@ test("a baseline timeout stops the owned workload", async () => {
     }), /timed out/);
     assert.equal(exited, true);
 });
+
+test("benchmark.sh advertises the new modes and rejects invalid rounds before running", async () => {
+    const { spawnSync } = await import("node:child_process");
+    const run = (...args: string[]) => spawnSync("bash", ["benchmark.sh", ...args], { encoding: "utf8" });
+    const help = run("--help");
+    assert.equal(help.status, 0);
+    for (const mode of ["--all", "--cgroup-v1", "--cgroup-v2", "--scx"]) {
+        assert.ok(help.stdout.includes(mode));
+        assert.equal(run(mode, "0").status, 2);
+        assert.equal(run(mode, "31").status, 2);
+    }
+    assert.equal(run("--unknown").status, 2);
+});
+
+test("benchmark reports distinguish v1 ns, v2 us and missing counters", async () => {
+    const { parseStats, median, report } = await import("../bench/group-trials.mjs");
+    const expected = { throttles: 7, throttledMs: 1.5 };
+    assert.deepEqual(parseStats("nr_throttled 7\nthrottled_time 1500000\n", true), expected);
+    assert.deepEqual(parseStats("nr_throttled 7\nthrottled_usec 1500\n", false), expected);
+    assert.throws(() => parseStats("usage_usec 5", false), /Missing/);
+    assert.equal(median([2, 4, 1, 3]), 2.5);
+    assert.throws(() => report([], "v1", 1), /Incomplete/);
+    const rows = ["cpu", "wakeup", "mixed"].flatMap(scenario => ["base", "quota"].map(mode => ({
+        scenario, mode, elapsedMs: 1200, cpuPct: 99, workMs: 1000, timerP99Ms: scenario === "cpu" ? null : 3,
+        ...expected
+    })));
+    assert.throws(() => report(rows, "v2", 1), /weight/);
+    const shares = [1, 2].map(ratio => ({ scenario: "share", ratio, cpu: "0", secondPct: 100 * ratio / (ratio + 1) }));
+    assert.match(report([...rows, ...shares], "v2", 1), /66.67%/);
+});

@@ -329,7 +329,23 @@ export async function registerCurrentAgent(projectDir?: string): Promise<{ regis
     while (parentPid > 0) {
         if (seen.has(parentPid) || ancestors.length >= 128) fail("INVALID_PROCESS_TREE", "Agent 祖先鏈循環或過深");
         seen.add(parentPid);
-        const ancestor = await maybeProcess(parentPid);
+        let ancestor: ProcessRecord | null;
+        try {
+            ancestor = await maybeProcess(parentPid);
+        } catch (error) {
+            // WSL Relay belongs to root. The v2 trial can only move its own worker.
+            const e = error as NodeJS.ErrnoException;
+            if (!["EACCES", "EPERM"].includes(errno(error)) ||
+                e.syscall !== "readlink" || e.path !== `/proc/${parentPid}/ns/pid`) throw error;
+            const mounts = await fs.readFile("/proc/self/mountinfo", "utf8");
+            const { parseCpuMounts } = await import("./cgroup-root.js");
+            if (parseCpuMounts(mounts).length || !mounts.includes(" - cgroup2 ")) throw error;
+            const status = await fs.readFile(`/proc/${parentPid}/status`, "utf8");
+            const uid = status.match(/^Uid:\s+(\d+)/m);
+            if (!uid || Number(uid[1]) === session.self.identity.uid) throw error;
+            console.warn(`[Agent Protection] PID ${parentPid} 屬於其他帳號，無法讀取 namespace，停止向上追溯`);
+            break;
+        }
         if (!ancestor || ancestor.identity.pidNamespace !== session.self.identity.pidNamespace) break;
         if (ancestor.alive && ancestor.tgid === parentPid) ancestors.push(ancestor.identity);
         parentPid = ancestor.parentPid;

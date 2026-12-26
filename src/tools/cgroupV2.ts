@@ -1,45 +1,56 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { access, mkdir, readFile, realpath, rmdir, writeFile } from "node:fs/promises";
-import { constants } from "node:fs";
-import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { once } from "node:events";
-import { join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { promisify } from "node:util";
 import { policyCheck } from "../policy/guard.js";
 import { acquireCpuOperationLock } from "../../scripts/cpu-operation-lock.js";
+import { checkLimits, cpuState, inspectRoot, mount, read, runTrial, unifiedMount } from "../core/cgroupV2Trial.js";
+export { cpuState, unifiedMount };
 
-const mount = "/sys/fs/cgroup";
-const read = async (dir: string, name: string) => (await readFile(join(dir, name), "utf8")).trim();
-const optional = (dir: string, name: string) => read(dir, name).catch(e => {
-    if (e.code === "ENOENT" || e.code === "EOPNOTSUPP") return null;
-    throw e;
-});
-
-export function unifiedMount(info: string) {
-    return info.split("\n").some(line => line.includes(" - cgroup2 ") && line.split(" ")[4] === mount);
+type Probe = Awaited<ReturnType<typeof inspectRoot>>;
+type Trial = Awaited<ReturnType<typeof runTrial>>;
+type Restoration = { subtreeBefore: string[]; subtreeAfter: string[] };
+async function delegated(args: [], signal?: AbortSignal): Promise<Probe & Restoration>;
+async function delegated(args: [string, string], signal?: AbortSignal): Promise<Trial & Restoration>;
+async function delegated(args: string[], signal?: AbortSignal) {
+    const unit = "dg-trial-" + randomUUID() + ".service";
+    // Keep the caller (including the CLI, credentials and terminal) outside the trial.
+    signal?.throwIfAborted();
+    const { stdout } = await promisify(execFile)("systemd-run", [
+        "--user", "--quiet", "--wait", "--collect", "--pipe", "--unit=" + unit,
+        "--property=Delegate=cpu memory", "--property=DelegateSubgroup=agent",
+        "--property=RuntimeMaxSec=12s", "--working-directory=" + process.cwd(),
+        "--", process.execPath, "--import", "tsx", "scripts/cgroup-v2-delegate.ts", unit, ...args
+    ], { timeout: 16000 });
+    // Keep the operation lock until the short-lived unit has completed cleanup.
+    signal?.throwIfAborted();
+    return JSON.parse(stdout);
 }
 
-export async function inspectV2() {
+function managedMode() {
+    if ((process.env.DG_CGROUP_V2_MODE || "auto") !== "auto") return "readonly";
+    if (process.env.DG_CGROUP_V2_ROOT) return "manual";
+    return process.getuid?.() === 0 ? "readonly" : "systemd-user";
+}
+
+export async function inspectV2(probe = true, signal?: AbortSignal) {
     if (!unifiedMount(await readFile("/proc/self/mountinfo", "utf8")))
-        return { mounted: false, canTrial: false, reason: "NO_UNIFIED_MOUNT" };
-    const root = resolve(process.env.DG_CGROUP_V2_ROOT || mount);
-    if ((root !== mount && !root.startsWith(mount + "/")) || await realpath(root) !== root)
-        throw Error("Invalid DG_CGROUP_V2_ROOT");
-    const controllers = (await read(root, "cgroup.controllers")).split(/\s+/).filter(Boolean);
-    const enabled = (await read(root, "cgroup.subtree_control")).split(/\s+/).filter(Boolean);
-    const writable = await access(root, constants.W_OK | constants.X_OK).then(() => true, () => false);
-    const canTrial = root !== mount && controllers.includes("cpu") && enabled.includes("cpu") && writable;
-    return { mounted: true, root, controllers, enabled, writable, canTrial };
-}
-
-export async function cpuState(dir: string) {
-    const [max, weight, stat, pressure] = await Promise.all(
-        ["cpu.max", "cpu.weight", "cpu.stat", "cpu.pressure"].map(name => optional(dir, name)));
-    return { max, weight, stat: stat === null ? null : Object.fromEntries(stat.split("\n").map(line => {
-        const [key, value] = line.split(/\s+/);
-        return [key, Number(value)];
-    })), pressure };
+        return { mounted: false as const, canTrial: false, reason: "NO_UNIFIED_MOUNT" };
+    const info = await inspectRoot(process.env.DG_CGROUP_V2_ROOT || mount);
+    const mode = managedMode();
+    if (mode === "systemd-user" && probe) {
+        try {
+            const result = await delegated([], signal);
+            return { ...result, mode, temporary: true, observedRoot: info.root };
+        } catch (error) {
+            signal?.throwIfAborted();
+            const e = error as Error & { stderr?: string };
+            return { ...info, mode, canTrial: false, reason: e.stderr?.trim() || e.message };
+        }
+    }
+    return { ...info, mode, canTrial: mode === "manual" && info.canTrial };
 }
 
 function reply<T>(details: T) {
@@ -48,22 +59,23 @@ function reply<T>(details: T) {
 
 export const detectV2 = defineTool({
     name: "detect_cgroup_v2", label: "Cgroup v2",
-    description: "查詢統一掛載、管理根、控制器與 CPU 試驗前提。",
+    description: "檢查 CPU 試驗權限。temporary=true 代表獨立的 systemd 使用者委派，路徑只在本次探測有效。",
     parameters: Type.Object({}),
-    async execute() {
+    async execute(_id, _params, signal) {
         policyCheck("cpu", "detect_cgroup_v2");
-        return reply(await inspectV2());
+        return reply(await inspectV2(true, signal));
     }
 });
 
 export const getV2Cpu = defineTool({
     name: "get_cgroup_v2_cpu", label: "Cgroup v2 CPU",
-    description: "讀取管理根的 cpu.max、cpu.weight、cpu.stat、cpu.pressure。",
+    description: "只讀觀測根的 CPU 與記憶體統計，試驗權限以 detect_cgroup_v2 為準。",
     parameters: Type.Object({}),
     async execute() {
         policyCheck("cpu", "get_cgroup_v2_cpu");
-        const info = await inspectV2();
-        return reply(info.mounted && info.root ? { ...info, cpu: await cpuState(info.root) } : info);
+        const info = await inspectV2(false);
+        const { canTrial, ...observed } = info;
+        return reply(info.mounted ? { ...observed, cpu: await cpuState(info.root) } : info);
     }
 });
 
@@ -79,53 +91,28 @@ export const getV2Process = defineTool({
     }
 });
 
-// Only the new worker moves itself. Never use a caller-supplied PID or shell command.
-const worker = `
-require("node:fs").writeFileSync("cgroup.procs", "0");
-const end = performance.now() + 1000;
-while (performance.now() < end) {}
-`;
+export async function trialCpu(percent: number, weight: number, signal?: AbortSignal) {
+    policyCheck("cpu", "trial_cgroup_v2_cpu");
+    checkLimits(percent, weight);
+    const lock = await acquireCpuOperationLock();
+    try {
+        const info = await inspectV2(false);
+        signal?.throwIfAborted();
+        if (info.mounted && info.mode === "systemd-user")
+            return await delegated([String(percent), String(weight)], signal);
+        if (!info.mounted || !info.canTrial) throw Error("Need a delegated DG_CGROUP_V2_ROOT with +cpu");
+        return await runTrial(info.root, percent, weight, signal);
+    } finally { lock.close(); }
+}
 
 export const trialV2 = defineTool({
     name: "trial_cgroup_v2_cpu", label: "Temporary cgroup v2 CPU trial",
-    description: "明確授權後，在獨立臨時子組設定 CPU 配額與權重，執行一秒自有測試並清理。百分比以單核為準。",
+    description: "授權後設定臨時子組 CPU 配額和權重，自建進程跑一秒，回報 PID、歸屬、CPU 和記憶體數據及清理結果。",
     parameters: Type.Object({
         percent: Type.Integer({ minimum: 1, maximum: 100 }),
         weight: Type.Integer({ minimum: 1, maximum: 10000 })
     }, { additionalProperties: false }),
     async execute(_id, { percent, weight }, signal) {
-        policyCheck("cpu", "trial_cgroup_v2_cpu");
-        if (!Number.isInteger(percent) || percent < 1 || percent > 100 ||
-            !Number.isInteger(weight) || weight < 1 || weight > 10000) throw Error("Invalid CPU limits");
-        const lock = await acquireCpuOperationLock();
-        try {
-            const info = await inspectV2();
-            if (!info.canTrial || !info.root) throw Error("Need a delegated DG_CGROUP_V2_ROOT with +cpu");
-            signal?.throwIfAborted();
-            const dir = join(info.root, "dg-test-" + randomUUID());
-            await mkdir(dir, { mode: 0o700 });
-            try {
-                const max = percent * 1000 + " 100000";
-                await writeFile(join(dir, "cpu.max"), max, { flag: "r+" });
-                await writeFile(join(dir, "cpu.weight"), String(weight), { flag: "r+" });
-                const before = await cpuState(dir);
-                if (before.max !== max || before.weight !== String(weight)) throw Error("CPU settings mismatch");
-                signal?.throwIfAborted();
-                const child = execFile(process.execPath, ["-e", worker], {
-                    cwd: dir, env: {}, timeout: 5000, killSignal: "SIGKILL"
-                });
-                const stop = () => { child.kill("SIGKILL"); };
-                signal?.addEventListener("abort", stop, { once: true });
-                try {
-                    const [code] = await once(child, "close");
-                    signal?.throwIfAborted();
-                    if (code !== 0) throw Error("CPU worker failed or timed out");
-                } finally { signal?.removeEventListener("abort", stop); }
-                const after = await cpuState(dir);
-                return reply({ before, after, removed: true });
-            } finally {
-                await rmdir(dir);
-            }
-        } finally { lock.close(); }
+        return reply(await trialCpu(percent, weight, signal));
     }
 });

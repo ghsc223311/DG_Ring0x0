@@ -91,7 +91,9 @@ test("root remove rejects nonempty groups and preserves config and env", async t
 
 test("root lifecycle refuses while an Agent is registered", async t => {
     const f = await fixture(t); await createManagedRoot(undefined, f.project);
-    const agent = await registerCurrentAgent(f.project);
+    // The mock v1 mount is for root operations. Register against the actual host's /proc.
+    const host = t.mock.method(fs, "readFile", native.readFile);
+    const agent = await registerCurrentAgent(f.project).finally(() => host.mock.restore());
     try {
         await assert.rejects(removeManagedRoot(undefined, f.project), { code: "AGENT_RUNNING" });
         await assert.rejects(createManagedRoot(undefined, f.project), { code: "AGENT_RUNNING" });

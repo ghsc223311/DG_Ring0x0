@@ -56,7 +56,18 @@ curl -fsS http://127.0.0.1:8788/api/status
 | `get_process_cgroup_v2` | 查詢 PID 的統一階層歸屬 |
 | `trial_cgroup_v2_cpu` | 設定臨時子組配額和權重，回讀驗證，自建一秒測試進程，退出後移除子組 |
 
-未設定 `DG_CGROUP_V2_ROOT` 時只能讀取。短測需在 `.env` 指定已委派的可寫子目錄，其 `cgroup.subtree_control` 已包含 `cpu`。工具不修改父組、不搬移既有進程。背景多 Agent 診斷只加入管理根查詢，無短測權限。
+**安裝時會驗證 v2 寫入權限。** 使用平常執行 CLI 的帳號跑 `./install.sh`。在只有 v2 的主機上，安裝會嘗試一次 50% 單核、權重 100 的一秒短測，不呼叫模型。已安裝者直接執行以下命令，無需停止背景服務、重裝依賴或重填金鑰。
+
+~~~bash
+./install.sh --check-cgroup
+./agent.sh
+~~~
+
+- **自動委派**　未指定管理根的普通帳號透過 `systemd-run --user` 建立短暫服務，需要使用者管理器支援 `DelegateSubgroup` 並能委派 CPU。適用於已啟用 systemd 的相容 WSL。根目錄 `/sys/fs/cgroup` 保持原有權限。每次探測或試驗都重新取得委派，請勿把臨時路徑存入 `.env`。
+- **手動委派**　若已有管理員委派的子目錄，可在 `.env` 設定 `DG_CGROUP_V2_ROOT`。需啟用 `cpu`，並且有建立子組及從原位置遷入自建測試進程的權限。此路徑優先，失敗不會自動改用其他目錄。
+- **唯讀**　用 `DG_CGROUP_V2_MODE=readonly` 停用試驗。若使用者服務無法委派，安裝會提示原因，依賴仍可使用。`--check-cgroup` 在 v2 短測未通過時退出碼非零，v1 主機會明確跳過。背景診斷只讀取觀測根，無短測工具。
+
+`detect_cgroup_v2` 回報的 `canTrial` 表示試驗條件。實測結果中，`membership` 包含測試進程的 PID 和進入前後的歸屬，`before` 和 `after` 包含 CPU 限流統計與可讀取的記憶體指標。`empty` 與 `removed` 確認進程已結束、測試組已移除。自動模式另核對臨時委派的 `subtreeBefore`、`subtreeAfter`。
 
 可在互動 CLI 詢問「檢查 v2 CPU 配額和限流統計」。確認具備條件後，可要求「在臨時組測試 50% 單核配額、權重 100，回報結果和清理狀態」。單組短測只驗證權重回讀，不代表已量測同級競爭效果。
 
@@ -138,6 +149,25 @@ grep '"event":"auto_' .dg-runtime/runtime.log | tail -n 15
 | cpu | 12 個計算執行緒各 300 批 | 整體完成時間 |
 | wakeup | 8 個執行緒各等待 300 次 2 ms | 計時器 P99 |
 | mixed | 10 個計算執行緒與 2 個週期喚醒執行緒 | 吞吐與前台等待的取捨 |
+
+### 自動偵測與 cgroup 對照
+
+~~~bash
+./benchmark.sh --all          # 基線一次，再跑本機可用的 cgroup 及 SCX 對照
+./benchmark.sh --cgroup-v1    # CPU 配額、cpu.shares
+./benchmark.sh --cgroup-v2    # CPU 配額、cpu.weight
+./benchmark.sh --scx          # 自動搜尋 scx_rusty
+./benchmark.sh --all 1        # 快測，每組一輪
+~~~
+
+新選項預設每組兩輪，接受 1 至 30 輪。`--all` 和 `--scx` 會短暫切換全機調度器，只在隔離測試機執行。自動模式使用環境變數 `SCX_BINARY` 或搜尋 Cargo、常用安裝目錄與 PATH。執行前確認二進位檔可信。全程不呼叫模型。
+
+- v1 使用已登記且身分相符的管理根，可用 `npm run cgroup:policy -- root list` 檢查。v2 使用既有的手動委派或 systemd 使用者臨時委派。兩者只操作新建的測試子組，工作進程自行加入，退出後清理。
+- 配額對照在同一父組下交替跑 base（子組不加限額）和 quota（每 100 ms 最多用 100 ms CPU，即一個邏輯核心的算力）。兩組都受祖先限制。CPU% 取工作區間 CPU 時間除以牆鐘時間，多核可超過 100%。限流時間為各 CPU 累計值，可能超過總耗時。
+- 權重測試讓兩個自建子組的計算進程綁定同一顆可用核心，同步競爭 1.5 秒，分別測 1:1 和 1:2。第二組的預期份額約為 50% 和 66.7%。負載、虛擬化及取樣時間都可能造成偏差。
+- 報告見終端列出的 `.dg-runtime/bench-*/summary.md`，原始資料為 `baseline.jsonl`（僅 --all）和 `v1.jsonl` 或 `v2.jsonl`。`SKIP` 表示後端不可用，單獨指定該後端則會失敗。量測錯誤、結果不一致或無法清理都會中止。各後端與本身的基線成對比較。
+
+### 手動指定 SCX
 
 在隔離 VM 上對照預設調度器與可信的 SCX 執行檔。需先確認 sched_ext 已停用、權限足夠、支援 switch_all，並以實際核心登記的 ops 名稱替換第二個參數。下例使用本機測過的版本。
 

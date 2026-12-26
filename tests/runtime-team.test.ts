@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+import { unifiedMount } from "../src/core/cgroupV2Trial.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { AgentConfig } from "../src/core/runtime.js";
@@ -51,7 +53,8 @@ test("four parallel isolated roles, deduplicated delegation and partial failure"
     assert.equal(result.partial, true);
     assert.deepEqual(result.failed.sort(), ["network", "security"]);
     assert.deepEqual(result.reports, { cpu: "cpu report", memory: "memory report" });
-    assert.equal(events.filter(e => e === "tool_result").length, 7);
+    const v2 = unifiedMount(await readFile("/proc/self/mountinfo", "utf8"));
+    assert.equal(events.filter(e => e === "tool_result").length, v2 ? 8 : 7);
 });
 
 test("Supervisor cannot claim success without delegating", async () => {
@@ -102,7 +105,6 @@ test("runtime controls identify the observing Agent, independent of workload PID
 
 test("cgroup v2 Skill and tools are scoped to the CPU agent", async () => {
     const { v2CpuConfig, cpuDiagnostics } = await import("../src/agents/cpu.js");
-    const { unifiedMount } = await import("../src/tools/cgroupV2.js");
     assert.equal(unifiedMount("1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw"), true);
     assert.equal(unifiedMount("1 0 0:1 / /sys/fs/cgroup rw - cgroup cgroup rw,cpu"), false);
     const config = await v2CpuConfig();
@@ -137,5 +139,49 @@ test("cgroup v2 reads CPU counters, distinguishes missing limits and rejects uns
     await assert.rejects(trial(0, 100), /Invalid CPU limits/);
     await assert.rejects(trial(50, 10001), /Invalid CPU limits/);
     await assert.rejects(getV2Process.execute("test", { pid: -1 }, undefined, undefined, {} as never), /Invalid PID/);
-    if (!(await inspectV2()).mounted) await assert.rejects(trial(50, 100), /delegated/);
+    if (!(await inspectV2(false)).mounted) await assert.rejects(trial(50, 100), /delegated/);
+});
+
+test("v2 observation never writes, readonly mode rejects even valid limits", async t => {
+    const { inspectV2, trialCpu } = await import("../src/tools/cgroupV2.js");
+    const { inspectRoot } = await import("../src/core/cgroupV2Trial.js");
+    const old = process.env.DG_CGROUP_V2_MODE;
+    process.env.DG_CGROUP_V2_MODE = "readonly";
+    t.after(() => {
+        if (old === undefined) delete process.env.DG_CGROUP_V2_MODE;
+        else process.env.DG_CGROUP_V2_MODE = old;
+    });
+    assert.equal((await inspectV2()).canTrial, false);
+    await assert.rejects(trialCpu(50, 100), /delegated/);
+    await assert.rejects(inspectRoot("/sys/fs/cgroup/../"), /Invalid DG_CGROUP_V2_ROOT/);
+});
+
+test("delegated v2 trial verifies the real worker and restores the private subtree",
+    { skip: process.env.DG_TEST_V2 !== "1", timeout: 40000 }, async () => {
+    const { readFile, stat } = await import("node:fs/promises");
+    const { v2CpuConfig } = await import("../src/agents/cpu.js");
+    const agent = await v2CpuConfig();
+    const invoke = async (name: string, params = {}) => {
+        const tool = agent.tools.find(item => item.name === name)!;
+        return (await tool.execute("test", params as never, undefined, undefined, {} as never)).details as any;
+    };
+    const location = await readFile("/proc/self/cgroup", "utf8");
+    const control = await readFile("/sys/fs/cgroup/cgroup.subtree_control", "utf8");
+    const probe = await invoke("detect_cgroup_v2");
+    assert.equal(probe.mode, "systemd-user");
+    assert.equal(probe.canTrial, true, probe.reason);
+    assert.equal(probe.writable, true);
+    const r = await invoke("trial_cgroup_v2_cpu", { percent: 50, weight: 123 });
+    assert.equal(r.before.max, "50000 100000");
+    assert.equal(r.after.weight, "123");
+    assert.ok(r.after.stat.usage_usec > r.before.stat.usage_usec);
+    assert.deepEqual(r.membership.members, [r.membership.pid]);
+    assert.notEqual(r.membership.pid, process.pid);
+    assert.notEqual(r.membership.original, r.membership.current);
+    assert.equal(r.membership.current, "0::" + r.dir.slice("/sys/fs/cgroup".length));
+    assert.deepEqual(r.subtreeBefore, r.subtreeAfter);
+    assert.ok(r.empty && r.removed);
+    await assert.rejects(stat(r.dir), { code: "ENOENT" });
+    assert.equal(await readFile("/proc/self/cgroup", "utf8"), location);
+    assert.equal(await readFile("/sys/fs/cgroup/cgroup.subtree_control", "utf8"), control);
 });

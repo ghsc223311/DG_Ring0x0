@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { unifiedMount } from "../src/tools/cgroupV2.js";
+import { inspectV2, unifiedMount } from "../src/tools/cgroupV2.js";
 /** 新的啟動 preload：先完成管理根初始化，再登記 Agent PID。 */
 import { parseCpuMounts, initializeRootLocked, withRootLifecycleLock } from "../src/policy/cgroup-root.js";
 
@@ -7,7 +7,12 @@ const projectDir = process.cwd();
 try {
     const mounts = await readFile("/proc/self/mountinfo", "utf8");
     if (!parseCpuMounts(mounts).length && unifiedMount(mounts)) {
-        console.log("[Cgroup v2] 使用統一階層，跳過 v1 管理根初始化");
+        const info = await inspectV2();
+        if (info.mounted && info.canTrial) {
+            console.log(`[Cgroup v2] ${info.mode} 可進行隔離 CPU 短測 (canTrial=true)`);
+        } else {
+            console.warn("[Cgroup v2] 唯讀診斷 (canTrial=false)", info.reason || "請檢查使用者委派設定");
+        }
         await import("./protect-agent.js");
     } else await withRootLifecycleLock(projectDir, async () => {
         const result = await initializeRootLocked(projectDir);
