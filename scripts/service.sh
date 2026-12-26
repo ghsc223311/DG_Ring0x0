@@ -90,9 +90,9 @@ case "$action" in
         npm ci --prefer-offline --no-audit --no-fund --include=dev 9>&-
         npm run typecheck
         if [[ ! -e .env ]]; then
-            printf 'DEEPSEEK_API_KEY=\nAGENT_NAME=DG_Ring0x0\nLOG_LEVEL=info\n' > .env
+            install -m 600 .env.example .env
         fi
-        echo "Ready: ./start.sh  |  Model: edit .env, then npm run pi and select /model"
+        echo "Ready: ./start.sh  |  Model: ./setting.sh"
         ;;
     start) check_node; start ;;
     stop) stop ;;

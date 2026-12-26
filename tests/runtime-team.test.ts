@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+import { unifiedMount } from "../src/core/cgroupV2Trial.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { AgentConfig } from "../src/core/runtime.js";
@@ -100,7 +102,8 @@ test("four parallel isolated roles, deduplicated delegation and partial failure"
     assert.equal(result.partial, true);
     assert.deepEqual(result.failed.sort(), ["network", "security"]);
     assert.deepEqual(result.reports, { cpu: "cpu report", memory: "memory report" });
-    assert.equal(events.filter(e => e === "tool_result").length, 7);
+    const v2 = unifiedMount(await readFile("/proc/self/mountinfo", "utf8"));
+    assert.equal(events.filter(e => e === "tool_result").length, v2 ? 8 : 7);
 });
 
 test("Supervisor cannot claim success without delegating", async () => {
@@ -138,7 +141,7 @@ test("each diagnostic Skill loads and every scoped probe passes policy on Linux"
         return "ok";
     });
     assert.deepEqual(result.failed, []);
-    assert.equal(tools.size, 13);
+    assert.equal(tools.size, tools.has("get_cgroup_v2_cpu") ? 14 : 13);
     assert.equal(skills.size, 4);
 });
 
@@ -147,4 +150,159 @@ test("runtime controls identify the observing Agent, independent of workload PID
     const result = await processControls.execute("self", {}, undefined, undefined, {} as never);
     assert.equal((result.details as { pid: number }).pid, process.pid);
     assert.equal((result.details as { scope: string }).scope, "agent_self");
+});
+
+test("cgroup v2 Skill and tools are scoped to the CPU agent", async () => {
+    const { v2CpuConfig, cpuDiagnostics } = await import("../src/agents/cpu.js");
+    assert.equal(unifiedMount("1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw"), true);
+    assert.equal(unifiedMount("1 0 0:1 / /sys/fs/cgroup rw - cgroup cgroup rw,cpu"), false);
+    const config = await v2CpuConfig();
+    assert.match(config.systemPrompt, /name: cgroup-v2-cpu/);
+    const names = config.tools.map(t => t.name);
+    for (const name of ["detect_cgroup_v2", "get_cgroup_v2_cpu", "get_process_cgroup_v2", "trial_cgroup_v2_cpu",
+        "inspect_process_cpu_v2", "limit_process_cpu_v2", "list_process_limits_v2"]) {
+        assert.ok(names.includes(name));
+        policyCheck("cpu", name);
+        assert.throws(() => policyCheck("network", name));
+    }
+    assert.ok(!names.includes("attach_process"));
+    assert.ok(!(await cpuDiagnostics()).tools.some(t => ["trial_cgroup_v2_cpu", "limit_process_cpu_v2"].includes(t.name)));
+});
+
+test("cgroup v2 reads CPU counters, distinguishes missing limits and rejects unsafe parameters", async t => {
+    const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { cpuState, trialV2, getV2Process, inspectV2 } = await import("../src/tools/cgroupV2.js");
+    const dir = await mkdtemp(tmpdir() + "/dg-v2-");
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await writeFile(dir + "/cpu.stat", "usage_usec 200\nnr_throttled 3\n");
+    assert.equal((await cpuState(dir)).max, null);
+    await writeFile(dir + "/cpu.max", "50000 100000\n");
+    await writeFile(dir + "/cpu.weight", "100\n");
+    const data = await cpuState(dir);
+    assert.equal(data.max, "50000 100000");
+    assert.equal(data.weight, "100");
+    assert.equal(data.stat?.nr_throttled, 3);
+    assert.equal(data.pressure, null);
+    const trial = (percent: number, weight: number) =>
+        trialV2.execute("test", { percent, weight }, undefined, undefined, {} as never);
+    await assert.rejects(trial(0, 100), /Invalid CPU limits/);
+    await assert.rejects(trial(50, 10001), /Invalid CPU limits/);
+    await assert.rejects(getV2Process.execute("test", { pid: -1 }, undefined, undefined, {} as never), /Invalid PID/);
+    if (!(await inspectV2(false)).mounted) await assert.rejects(trial(50, 100), /delegated/);
+});
+
+test("v2 observation never writes, readonly mode rejects even valid limits", async t => {
+    const { inspectV2, trialCpu } = await import("../src/tools/cgroupV2.js");
+    const { inspectRoot } = await import("../src/core/cgroupV2Trial.js");
+    const old = process.env.DG_CGROUP_V2_MODE;
+    process.env.DG_CGROUP_V2_MODE = "readonly";
+    t.after(() => {
+        if (old === undefined) delete process.env.DG_CGROUP_V2_MODE;
+        else process.env.DG_CGROUP_V2_MODE = old;
+    });
+    assert.equal((await inspectV2()).canTrial, false);
+    await assert.rejects(trialCpu(50, 100), /delegated/);
+    await assert.rejects(inspectRoot("/sys/fs/cgroup/../"), /Invalid DG_CGROUP_V2_ROOT/);
+});
+
+test("delegated v2 trial verifies the real worker and restores the private subtree",
+    { skip: process.env.DG_TEST_V2 !== "1", timeout: 40000 }, async () => {
+    const { readFile, stat } = await import("node:fs/promises");
+    const { v2CpuConfig } = await import("../src/agents/cpu.js");
+    const agent = await v2CpuConfig();
+    const invoke = async (name: string, params = {}) => {
+        const tool = agent.tools.find(item => item.name === name)!;
+        return (await tool.execute("test", params as never, undefined, undefined, {} as never)).details as any;
+    };
+    const location = await readFile("/proc/self/cgroup", "utf8");
+    const control = await readFile("/sys/fs/cgroup/cgroup.subtree_control", "utf8");
+    const probe = await invoke("detect_cgroup_v2");
+    assert.equal(probe.mode, "systemd-user");
+    assert.equal(probe.canTrial, true, probe.reason);
+    assert.equal(probe.writable, true);
+    const r = await invoke("trial_cgroup_v2_cpu", { percent: 50, weight: 123 });
+    assert.equal(r.before.max, "50000 100000");
+    assert.equal(r.after.weight, "123");
+    assert.ok(r.after.stat.usage_usec > r.before.stat.usage_usec);
+    assert.deepEqual(r.membership.members, [r.membership.pid]);
+    assert.notEqual(r.membership.pid, process.pid);
+    assert.notEqual(r.membership.original, r.membership.current);
+    assert.equal(r.membership.current, "0::" + r.dir.slice("/sys/fs/cgroup".length));
+    assert.deepEqual(r.subtreeBefore, r.subtreeAfter);
+    assert.ok(r.empty && r.removed);
+    await assert.rejects(stat(r.dir), { code: "ENOENT" });
+    assert.equal(await readFile("/proc/self/cgroup", "utf8"), location);
+    assert.equal(await readFile("/sys/fs/cgroup/cgroup.subtree_control", "utf8"), control);
+});
+
+test("v2 PID writes need interactive confirmation and bounded inputs", async () => {
+    const { limitPidV2 } = await import("../src/tools/cgroupV2Pid.js");
+    const params = { pid: process.pid, expectedStartTicks: "123", percent: 50, seconds: 2 };
+    const invoke = (tool: ReturnType<typeof limitPidV2>, overrides = {}) =>
+        tool.execute("test", { ...params, ...overrides }, undefined, undefined, {} as never);
+    await assert.rejects(invoke(limitPidV2()), /互動終端確認/);
+    const tool = limitPidV2(async () => assert.fail("unexpected approval prompt"));
+    for (const invalid of [{ percent: 0 }, { percent: 101 }, { seconds: 1 }, { seconds: 61 },
+        { seconds: 3.5 }, { expectedStartTicks: "../123" }]) {
+        await assert.rejects(invoke(tool, invalid), /Invalid PID limit/);
+    }
+});
+
+test("v2 PID quota affects only the existing worker after approval, then restores it",
+    { skip: process.env.DG_TEST_V2_PID !== "1", timeout: 30000 }, async t => {
+    const { spawn } = await import("node:child_process");
+    const { once } = await import("node:events");
+    const { stat } = await import("node:fs/promises");
+    const { v2CpuConfig } = await import("../src/agents/cpu.js");
+    assert.ok(process.env.DG_CGROUP_V2_ROOT, "run inside a private delegated service");
+    const child = spawn("/usr/bin/yes", [], { stdio: "ignore" });
+    const ended = once(child, "exit");
+    t.after(async () => { child.kill(); await ended; });
+    const pid = child.pid!;
+    let approve = false, prompts = 0;
+    const agent = await v2CpuConfig(async offer => {
+        assert.equal(offer.pid, pid);
+        assert.equal(offer.sudo, false);
+        prompts++;
+        return approve;
+    });
+    async function invoke(name: string, args: object) {
+        const tool = agent.tools.find(x => x.name === name)!;
+        return (await tool.execute("test", args as never, undefined, undefined, {} as never)).details as any;
+    }
+    const location = () => readFile("/proc/" + pid + "/cgroup", "utf8");
+    const before = await location();
+    const inspect = (pid: number) => invoke("inspect_process_cpu_v2", { pid });
+    const sample = await inspect(pid);
+    assert.equal(sample.name, "yes");
+    assert.ok(sample.cpuPct > 0 && sample.elapsedMs >= 990);
+    assert.equal(sample.limit.mode, "delegated");
+    assert.equal((await inspect(process.pid)).limit.mode, "blocked");
+    const limit = (expectedStartTicks = sample.startTicks) =>
+        invoke("limit_process_cpu_v2", { pid, expectedStartTicks, percent: 30, seconds: 3 });
+    await assert.rejects(limit("0"), /PID changed/);
+    assert.equal(prompts, 0);
+    assert.equal((await limit()).applied, false);
+    assert.equal(await location(), before);
+    approve = true;
+    const r = await limit();
+    assert.equal(prompts, 2);
+    assert.ok(r.ok && r.memberVerified && r.restored && r.removed, JSON.stringify(r));
+    assert.equal(r.cpuMax, "30000 100000");
+    assert.ok(r.cpuPct > 0 && r.cpuPct < 40 && r.throttled > 0);
+    assert.equal(await location(), before);
+    assert.equal(await readFile("/proc/self/cgroup", "utf8"), before);
+    const identity = { pid, expectedStartTicks: sample.startTicks };
+    const held = await invoke("limit_process_cpu_v2", { ...identity, mode: "hold", percent: 30, weight: 125 });
+    assert.ok(held.ok && held.active && !held.restored);
+    assert.equal(held.weight, 125);
+    assert.equal((await inspect(pid)).managedLimit, true);
+    const groups = (await invoke("list_process_limits_v2", {})).groups;
+    assert.ok(groups.some((g: any) => g.members.includes(pid) && g.max === "30000 100000"));
+    const released = await invoke("limit_process_cpu_v2", { ...identity, mode: "release" });
+    assert.ok(released.ok && released.restored && released.removed);
+    assert.equal(await location(), before);
+    await assert.rejects(stat(held.group), { code: "ENOENT" });
+    await assert.rejects(stat(r.group), { code: "ENOENT" });
 });

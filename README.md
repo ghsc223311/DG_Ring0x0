@@ -1,6 +1,6 @@
 # DG_Ring0x0
 
-面向 openEuler 的資源管理 Agent，適用於 OS Competition 2026。Supervisor 委派 CPU、記憶體、網路及安全診斷，資源控制使用 cgroup v1，sched_ext 用於調度器試驗。
+面向 openEuler 的資源管理 Agent，適用於 OS Competition 2026。Supervisor 委派 CPU、記憶體、網路及安全診斷，支援 cgroup v1 管理與 v2 CPU 診斷、短測及既有 PID 限時及持續配額，sched_ext 用於調度器試驗。
 
 ## 系統架構
 
@@ -27,11 +27,86 @@ curl -fsS http://127.0.0.1:8788/api/status
 
 安裝會以 npm ci 按鎖檔重建 node_modules 並檢查型別，保留現有 .env。重新安裝前先停止服務和互動 CLI。HTTP 只監聽本機。預設啟用背景調度，持續 CPU 爭用會觸發模型呼叫並可能短暫切換全機調度器。可用 `./start.sh --port 18888`，重啟沿用埠號。日誌在 `.dg-runtime/runtime.log`，下次啟動會替換。status 退出碼 0、1、3 分別代表正常、健康檢查失敗、未運行。
 
+### 模型與 API 接口
+
+`./install.sh` 在互動終端提供設定選單，按 Enter 沿用現有設定。首次安裝從 `.env.example` 建立 `.env`，保留已有檔案。自動安裝可用 `./install.sh --skip-model`。隨時執行 `./setting.sh` 更換模型，不需重新安裝。
+
+~~~sh
+./setting.sh --show                  # 顯示目前模型，不顯示金鑰
+./setting.sh --providers             # PI 可用的供應商名稱
+./setting.sh --list anthropic         # 列出該供應商的模型 ID
+./setting.sh --use provider/model-id  # 替換成上面列出的完整名稱
+./setting.sh --custom https://example.com/v1 model-id
+./setting.sh --reset                 # 清除專案模型設定及專用金鑰，恢復 PI
+~~~
+
+- PI 模型可隱藏輸入 API Key，留空則使用該供應商的 PI 憑證或環境變數。切換會替換上一次的專案專用金鑰。
+- 自訂接口使用 OpenAI Chat Completions，填 Base URL、模型 ID 和獨立金鑰。遠端限 HTTPS，本機可用 HTTP。模型須支援串流和工具呼叫。PI 供應商模板 `config/openai-compatible.json` 預設採用 32K 上下文及 4096 輸出上限，請先確認接口能力。請只使用可信接口，模型會收到診斷資料。
+- 設定保存在專案根目錄 `.dg-model.env`，權限 600，使用明文並由 Git 忽略。請勿分享。設定時只做本機檢查，不驗證遠端金鑰及額度。
+- 專案設定優先於 PI，適用於 CLI、背景服務和決策測試。已啟動的 CLI 請重新開啟。背景服務會在建立新 Agent 時讀取設定，建議等本輪結束再切換，並執行 `./restart.sh`。獨立的 `npm run pi` 仍由 PI 管理。
+
+### cgroup v2 CPU 工具
+
+`./agent.sh` 優先使用既有的 v1 CPU 掛載。主機只有統一階層（`/sys/fs/cgroup` 的檔案系統為 `cgroup2`）時，CPU Agent 載入 `skills/cgroup-v2-cpu/SKILL.md`。此模式不初始化 v1 管理根，也不使用 v1 配額或遷移工具。
+
+| 工具 | 用途 |
+| --- | --- |
+| `detect_cgroup_v2` | 檢查掛載、控制器、子組啟用狀態和試驗條件 |
+| `get_cgroup_v2_cpu` | 讀取管理根的 cpu.max、cpu.weight、cpu.stat 和 cpu.pressure |
+| `get_process_cgroup_v2` | 查詢 PID 的統一階層歸屬 |
+| `trial_cgroup_v2_cpu` | 設定臨時子組配額和權重，回讀驗證，自建一秒測試進程，退出後移除子組 |
+| `inspect_process_cpu_v2` | 用一秒的進程 CPU 時間差計算單核用量，讀取 UID、啟動時間、原組配額和權重 |
+| `limit_process_cpu_v2` | 在終端確認後，設定限時或持續配額、權重，或解除限制 |
+| `list_process_limits_v2` | 查詢目前帳號建立的持續限額、成員、權重和限流次數 |
+
+#### 限制已在執行的 PID
+
+在 WSL 終端中，普通帳號的進程也可能位於 `/init.scope`。系統層和使用者委派區分屬不同分支，[核心要求遷移者有權寫入共同祖先的 cgroup.procs](https://docs.kernel.org/admin-guide/cgroup-v2.html#delegation-containment)。`canTrial=true` 只說明可以跑隔離短測。
+
+- **WSL 的 `/init.scope`**　使用普通帳號執行以下指令。首次使用時會透過 sudo 安裝 Python 3 工具至 `/usr/local/sbin/dg-cgroup-v2-pid`，由 root 持有，不修改 sudoers。版本不符時會提示安裝更新。每次操作都需經過 sudo 授權，勿用 sudo 啟動整個 Agent。
+- **已有手動委派**　若 PID 在 `DG_CGROUP_V2_ROOT` 內的子組且有遷入和遷回權限，直接執行 `./agent.sh`。持續限額要求原組為委派根的直接子組。指定委派時不會改走 sudo。
+- **唯讀或其他範圍**　`DG_CGROUP_V2_MODE=readonly`、其他帳號、root 進程、受保護 PID 和不符合條件的來源組只提供診斷。背景服務沒有此寫入工具。
+
+~~~bash
+./agent.sh --sudo
+~~~
+
+`--sudo` 只為專用工具取得授權，模型、Agent 和背景服務仍用普通帳號。也可分開執行 `./install.sh --install-pid-helper` 和 `./agent.sh`。不需要重啟背景服務。
+
+要持續限制某個 PID，可以依次輸入以下要求。
+
+- 「把 PID 12345 的 CPU 限在單核 30%，權重 125，直到我解除。」
+- 「列出現在由 DG 持續限制的進程。」
+- 「解除 PID 12345 的限額，移回原組。」
+
+持續模式會先量測兩秒再回報。退出 CLI 後仍保留限制，重新開啟 CLI 可解除。它不跨主機重啟。只有原始 PID、啟動時間、原組識別碼和成員相符時才會移回。若有其他成員，解除操作會停止並回報衝突。進程提前結束可能留下空組，請用查詢工具確認。
+
+在互動提示輸入「PID 12345 用量很高，用 cgroup 限制到單核 40%，測 10 秒後還原」，將 12345 換成現有 PID。CPU Agent 會先採樣，顯示 PID、名稱和提議的配額。輸入同一 PID 確認，按 Enter 取消。若系統要求密碼，只在 sudo 的終端提示輸入。
+
+未指定數值時，高用量進程預設提議單核 50%、10 秒。範圍為 1–100%、2–60 秒。配額只作用於新組，不改整個 `/init.scope`。工具以啟動時間核對身分，記錄 `cpu.max`、成員和限流次數。核對 `restored` 和 `removed` 確認移回及清理。測試期間新派生的子進程會繼承組別，若仍有成員，工具會嘗試解除限額並回報殘留路徑，不會殺掉其他進程。請避免對持續派生子進程的服務使用此短測。
+
+#### 隔離短測
+
+**安裝時會驗證 v2 寫入權限。** 使用平常執行 CLI 的帳號跑 `./install.sh`。在只有 v2 的主機上，安裝會嘗試一次 50% 單核、權重 100 的一秒短測，不呼叫模型。已安裝者直接執行以下命令，無需停止背景服務、重裝依賴或重填金鑰。
+
+~~~bash
+./install.sh --check-cgroup
+./agent.sh
+~~~
+
+- **自動委派**　未指定管理根的普通帳號透過 `systemd-run --user` 建立短暫服務，需要使用者管理器支援 `DelegateSubgroup` 並能委派 CPU。適用於已啟用 systemd 的相容 WSL。根目錄 `/sys/fs/cgroup` 保持原有權限。每次探測或試驗都重新取得委派，請勿把臨時路徑存入 `.env`。
+- **手動委派**　若已有管理員委派的子目錄，可在 `.env` 設定 `DG_CGROUP_V2_ROOT`。需啟用 `cpu`，並且有建立子組及從原位置遷入自建測試進程的權限。此路徑優先，失敗不會自動改用其他目錄。
+- **唯讀**　用 `DG_CGROUP_V2_MODE=readonly` 停用試驗。若使用者服務無法委派，安裝會提示原因，依賴仍可使用。`--check-cgroup` 在 v2 短測未通過時退出碼非零，v1 主機會明確跳過。背景診斷只讀取觀測根，無短測工具。
+
+`detect_cgroup_v2` 回報的 `canTrial` 表示試驗條件。實測結果中，`membership` 包含測試進程的 PID 和進入前後的歸屬，`before` 和 `after` 包含 CPU 限流統計與可讀取的記憶體指標。`empty` 與 `removed` 確認進程已結束、測試組已移除。自動模式另核對臨時委派的 `subtreeBefore`、`subtreeAfter`。
+
+可在互動 CLI 詢問「檢查 v2 CPU 配額和限流統計」。確認具備條件後，可要求「在臨時組測試 50% 單核配額、權重 100，回報結果和清理狀態」。單組短測只驗證權重回讀，不代表已量測同級競爭效果。
+
 ### 背景調度
 
 **執行 `./start.sh` 就能啟動背景監控與自動調度，無需另開 `./agent.sh`。** Runtime 常駐採樣，必要時才透過 Linux 核心的 `sched_ext` 框架載入 `scx_rusty` 調度器。平時看到 `auto.phase` 為 `watching`、核心狀態為 `disabled`，表示服務正在監控，主機使用預設調度器。
 
-啟動前請在 `.env` 設定模型金鑰，透過 `npm run pi` 的 `/model` 選擇模型。自動調度需要核心支援 `sched_ext` 和全量切換，服務帳號須有載入調度器的權限。Runtime 會搜尋 `scx_rusty`，也可在 `.env` 用 `SCX_BINARY` 指定其絕對路徑。若只需要監控，設定 `DG_AUTO_SCX=0` 後執行 `./restart.sh`。
+啟動前請用 `./setting.sh` 設定模型或沿用 PI 憑證。自動調度需要核心支援 `sched_ext` 和全量切換，服務帳號須有載入調度器的權限。Runtime 會搜尋 `scx_rusty`，也可在 `.env` 用 `SCX_BINARY` 指定其絕對路徑。若只需要監控，設定 `DG_AUTO_SCX=0` 後執行 `./restart.sh`。
 
 #### 觸發、驗證與回滾
 
@@ -75,7 +150,7 @@ grep '"event":"auto_' .dg-runtime/runtime.log | tail -n 15
 
 ### 使用 Agent
 
-在 `.env` 設定模型 API 金鑰，例如 `DEEPSEEK_API_KEY`。執行 `npm run pi` 並以 `/model` 選擇模型，按 Ctrl+S 儲存預設模型。退出後使用以下入口。互動模式沿用原 cgroup 初始化，需要對應權限。一次性任務會讓四個專家進行唯讀診斷，會使用模型額度。詳見 [Runtime](cmd/runtime/README.md)。
+模型設定見上方「模型與 API 接口」。互動模式沿用原 cgroup 初始化，需要對應權限。一次性任務會讓四個專家進行唯讀診斷，會使用模型額度。詳見 [Runtime](cmd/runtime/README.md)。
 
 ~~~sh
 ./agent.sh "分析 CPU、記憶體、網路和安全設定"
@@ -118,6 +193,25 @@ node tests/ebpf-live.mjs --sudo
 | cpu | 12 個計算執行緒各 300 批 | 整體完成時間 |
 | wakeup | 8 個執行緒各等待 300 次 2 ms | 計時器 P99 |
 | mixed | 10 個計算執行緒與 2 個週期喚醒執行緒 | 吞吐與前台等待的取捨 |
+
+### 自動偵測與 cgroup 對照
+
+~~~bash
+./benchmark.sh --all          # 基線一次，再跑本機可用的 cgroup 及 SCX 對照
+./benchmark.sh --cgroup-v1    # CPU 配額、cpu.shares
+./benchmark.sh --cgroup-v2    # CPU 配額、cpu.weight
+./benchmark.sh --scx          # 自動搜尋 scx_rusty
+./benchmark.sh --all 1        # 快測，每組一輪
+~~~
+
+新選項預設每組兩輪，接受 1 至 30 輪。`--all` 和 `--scx` 會短暫切換全機調度器，只在隔離測試機執行。自動模式使用環境變數 `SCX_BINARY` 或搜尋 Cargo、常用安裝目錄與 PATH。執行前確認二進位檔可信。全程不呼叫模型。
+
+- v1 使用已登記且身分相符的管理根，可用 `npm run cgroup:policy -- root list` 檢查。v2 使用既有的手動委派或 systemd 使用者臨時委派。兩者只操作新建的測試子組，工作進程自行加入，退出後清理。
+- 配額對照在同一父組下交替跑 base（子組不加限額）和 quota（每 100 ms 最多用 100 ms CPU，即一個邏輯核心的算力）。兩組都受祖先限制。CPU% 取工作區間 CPU 時間除以牆鐘時間，多核可超過 100%。限流時間為各 CPU 累計值，可能超過總耗時。
+- 權重測試讓兩個自建子組的計算進程綁定同一顆可用核心，同步競爭 1.5 秒，分別測 1:1 和 1:2。第二組的預期份額約為 50% 和 66.7%。負載、虛擬化及取樣時間都可能造成偏差。
+- 報告見終端列出的 `.dg-runtime/bench-*/summary.md`，原始資料為 `baseline.jsonl`（僅 --all）和 `v1.jsonl` 或 `v2.jsonl`。`SKIP` 表示後端不可用，單獨指定該後端則會失敗。量測錯誤、結果不一致或無法清理都會中止。各後端與本身的基線成對比較。
+
+### 手動指定 SCX
 
 在隔離 VM 上對照預設調度器與可信的 SCX 執行檔。需先確認 sched_ext 已停用、權限足夠、支援 switch_all，並以實際核心登記的 ops 名稱替換第二個參數。下例使用本機測過的版本。
 

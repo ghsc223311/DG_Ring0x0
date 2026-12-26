@@ -1,3 +1,4 @@
+import { selectModel } from "./model.js";
 
 import {
     createAgentSession,
@@ -26,6 +27,7 @@ export async function createRuntime(config: AgentConfig) {
     await loader.reload();
 
     const { session } = await createAgentSession({
+        ...await selectModel(),
         resourceLoader: loader,
         sessionManager: SessionManager.inMemory(),
         tools: config.tools.map(tool => tool.name),

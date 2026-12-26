@@ -5,7 +5,8 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { createRuntime } from "../core/runtime.js";
 import { policyCheck } from "../policy/guard.js";
 
-import { cpuAgent, diagnoseForegroundLatency } from "./cpu.js";
+import type { ConfirmLimit } from "../tools/cgroupV2Pid.js";
+import { cpuAgent, diagnoseForegroundLatency, usesV2Cpu } from "./cpu.js";
 import { networkAgent } from "./network.js";
 import { securityAgent } from "./security.js";
 import { memoryAgent } from "./memory.js";
@@ -15,7 +16,7 @@ export function dispatchForegroundLatency(latencyMs: readonly number[]) {
     return diagnoseForegroundLatency(latencyMs);
 }
 
-const delegateCpu = defineTool({
+const delegateCpu = (confirm?: ConfirmLimit) => defineTool({
     name: "delegate_cpu",
     label: "CPU Agent",
 
@@ -34,7 +35,7 @@ const delegateCpu = defineTool({
 
         console.log("[Supervisor] 正在向 CPU 智能体分派任务");
 
-        const result = await cpuAgent(params.task);
+        const result = await cpuAgent(params.task, confirm);
 
         return {
             content: [{
@@ -90,8 +91,12 @@ function delegateSpecialist(role: "network" | "security", description: string, a
     });
 }
 
-export async function createSupervisor() {
+export async function createSupervisor(confirm?: ConfirmLimit) {
 
+    const pidRules = await usesV2Cpu() ? `- 委派时保留用户提供的 PID、参数和限制。用户没有提供组名、步骤或恢复要求时，不要把它们当成前提。
+- 用户说某个 PID 用量高、想用 cgroup 调整时，原样转交 CPU Agent。v2 先用 inspect_process_cpu_v2 采样该 PID，根据原意通过 limit_process_cpu_v2 提出短测、持续配额或解除，并在终端询问本人。明确要求持续限制时委派 hold，解除时委派 release，列出现有限额委派 list_process_limits_v2。不要擅自把调整需求改写成仅诊断。用户只问查询、禁止操作时严格只读。
+- v2 的隔离短测权限与既有 PID 权限不同。所有操作以工具返回的确认、实测和恢复结果为准。`
+        : "- 委派时完整传递目标 PID、测试组名、测试步骤和恢复要求。";
     return createRuntime({
         name: "Supervisor Agent",
 
@@ -119,7 +124,7 @@ Rules:
 - CPU 后端选择委托给 CPU Agent，原样传达用户目标、指定后端，以及用户是否明确接受降级。
 - 绝不捏造性能指标。
 - 将用户明确授权的 cgroup 实测完整委派给 CPU Agent。
-- 委派时完整传递目标 PID、测试组名、测试步骤和恢复要求。
+${pidRules}
 - 自身不直接修改资源配置，执行结果以 CPU Agent 的实际工具返回为准。
 - 使用用户所用的语言进行回复。
 
@@ -133,7 +138,7 @@ Rules:
         `,
 
         tools: [
-            delegateCpu,
+            delegateCpu(confirm),
             delegateMemory,
             delegateSpecialist("network", "委派本機網路診斷", networkAgent),
             delegateSpecialist("security", "委派本機安全設定檢查", securityAgent)

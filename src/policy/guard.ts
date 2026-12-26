@@ -14,6 +14,12 @@ const permissions: Record<string, string[]> = {
         "get_ebpf_metrics",
         "plan_cpu_backend",
         // Cgroup 查詢
+        "detect_cgroup_v2",
+        "get_cgroup_v2_cpu",
+        "get_process_cgroup_v2",
+        "inspect_process_cpu_v2",
+        "limit_process_cpu_v2", "list_process_limits_v2",
+        "trial_cgroup_v2_cpu",
         "detect_cgroup",
         "list_cgroups",
         "list_processes",

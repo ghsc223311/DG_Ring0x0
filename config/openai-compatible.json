@@ -1,0 +1,15 @@
+{
+  "name": "DG OpenAI compatible",
+  "api": "openai-completions",
+  "models": [
+    {
+      "id": "MODEL_ID",
+      "name": "MODEL_ID",
+      "reasoning": false,
+      "input": ["text"],
+      "contextWindow": 32768,
+      "maxTokens": 4096,
+      "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+    }
+  ]
+}

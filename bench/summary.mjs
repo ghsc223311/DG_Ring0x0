@@ -6,9 +6,9 @@ function median(numbers) {
     const mid = Math.floor(sorted.length / 2);
     return (sorted[mid] + sorted[sorted.length - mid - 1]) / 2;
 }
-console.log("# 排程對照摘要\n\n各欄取每輪中位數。耗時包含啟動開銷，P99 為 2 ms 計時器實際等待時間。負變化表示耗時縮短。\n");
-console.log("| 負載 | 輪數 | 預設 ms | SCX ms | 耗時變化 | 預設 P99 ms | SCX P99 ms |");
-console.log("|---|---:|---:|---:|---:|---:|---:|");
+console.log("### 排程對照摘要\n\n各欄取每輪中位數。耗時包含啟動開銷，CPU% 為工作階段單核用量，P99 為 2 ms 計時器實際等待時間。負變化表示耗時縮短。\n");
+console.log("| 負載 | 輪數 | 預設 ms | SCX ms | 耗時變化 | 預設 P99 ms | SCX P99 ms | 預設 CPU% | SCX CPU% |");
+console.log("|---|---:|---:|---:|---:|---:|---:|---:|---:|");
 for (const name of ["cpu", "wakeup", "mixed"]) {
     const read = ext => readFileSync(join(dir, name + ext), "utf8");
     const md = read(".md");
@@ -21,7 +21,9 @@ for (const name of ["cpu", "wakeup", "mixed"]) {
         if (line.startsWith('{"scenario":')) {
             const data = JSON.parse(line);
             if (data.scenario !== name || rows[samples.length]?.[2] !== mode) throw new Error("Mode mismatch");
-            samples.push({ ...data, mode });
+            const cpuPct = 100 * data.cpuMs / data.workMs;
+            if (!Number.isFinite(cpuPct) || data.workMs <= 0) throw Error("Invalid CPU sample");
+            samples.push({ ...data, mode, cpuPct });
         }
     }
     if (!samples.length || samples.length !== rows.length || new Set(samples.map(s => s.checksum)).size !== 1)
@@ -31,5 +33,5 @@ for (const name of ["cpu", "wakeup", "mixed"]) {
     const [, base, scx, change] = md.match(/默认调度中位数：([\d.]+) ms\s+- sched_ext 中位数：([\d.]+) ms\s+- 相对耗时变化：([-\d.]+)%/);
     const p99 = m => name === "cpu" ? "—" : values(m, "timerP99Ms").toFixed(2);
     console.log(["", name, rows.length / 2, base, scx,
-        change + "%", p99("default"), p99("sched_ext"), ""].join(" | ").trim());
+        change + "%", p99("default"), p99("sched_ext"), values("default", "cpuPct").toFixed(2), values("sched_ext", "cpuPct").toFixed(2), ""].join(" | ").trim());
 }

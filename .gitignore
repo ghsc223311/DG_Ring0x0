@@ -6,3 +6,4 @@ ebpf/build/
 /run/
 .dg-runtime/
 tests/
+run/
