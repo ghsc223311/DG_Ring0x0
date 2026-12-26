@@ -5,10 +5,14 @@ import { fileURLToPath } from "node:url";
 export const collectorBinary = fileURLToPath(new URL("../../core/ebpf-collector", import.meta.url));
 export const moduleNames = ["cpu", "memory", "io", "network", "syscall"] as const;
 export type ModuleName = typeof moduleNames[number];
-type Cpu = { targetWakeups?: number };
+type Cpu = {
+    targetWakeups?: number; targetSwitches?: number; targetPreemptions?: number;
+    targetMigrations?: number; targetRunUs?: number;
+    cores?: { cpu: number; switches: number; targetRunUs?: number }[];
+};
 type Memory = { targetReclaimUs?: number };
 type Network = { targetSendBytes?: number; targetReceiveBytes?: number };
-type Proc = ReturnType<typeof compare>;
+type Proc = ReturnType<typeof compare> & { aligned?: boolean };
 export type Sample = {
     event: "sample"; monoMs: number; intervalMs: number; omitted: number;
     cpu: (Cpu & { wait: number[]; targetWait?: number[] }) | null;
@@ -28,7 +32,22 @@ export function distribution(bins: number[]) {
         const i = bins.findIndex(n => (rank -= n) <= 0);
         return { minUs: i ? 2 ** i : 0, maxExclusiveUs: i === bins.length - 1 ? null : 2 ** (i + 1) };
     }
-    return { count, p50: percentile(50), p95: percentile(95), p99: percentile(99) };
+    // Only bucket boundaries support exact exceedance counts.
+    const thresholds = [10, 12, 13, 14, 15].map(i => {
+        const n = bins.slice(i).reduce((sum, value) => sum + value, 0);
+        return { atLeastUs: 2 ** i, count: n, ratio: count ? n / count : null };
+    });
+    return { count, p50: percentile(50), p95: percentile(95), p99: percentile(99), thresholds };
+}
+
+export function combinedWait(windows: number[][]) {
+    if (!windows.length) return null;
+    const sum = Array<number>(24).fill(0);
+    for (const bins of windows) {
+        if (bins.length !== sum.length) throw new Error("Invalid eBPF histogram");
+        bins.forEach((n, i) => { sum[i] += n; });
+    }
+    return { windows: windows.length, ...distribution(sum) };
 }
 
 // Hints describe one interval. They never authorize a scheduling or quota change.
@@ -57,7 +76,7 @@ export function summarize(sample: Sample, proc: Proc) {
         meanQueueUs: io?.queueSamples ? io.queueUs / io.queueSamples : null,
         meanRttUs: network?.rttSamples ? network.rttUs / network.rttSamples : null,
         meanConnectUs: network?.connects ? network.connectUs / network.connects : null,
-        workload: classify(proc.target, sample.intervalMs / 1000, cpu, memory, network)
+        workload: proc.aligned === false ? null : classify(proc.target, sample.intervalMs / 1000, cpu, memory, network)
     };
 }
 

@@ -63,10 +63,10 @@ export function analyzeSyscalls(sample: SyscallSample, waitP95MinUs?: number) {
     const suggestions: string[] = [];
     if (scope === "target" && calls && !sample.mapErrors) {
         if (entries.some(e => e.name === "futex" && e.slow > 0))
-            suggestions.push("检查线程同步、条件变量和正常超时，不能仅凭 futex 慢调用认定锁竞争。");
+            suggestions.push("检查线程同步、条件变量和业务进展。仅统计已配对的退出事件，无法确认或排除死锁、活锁及其他线程长期阻塞。");
         if (entries.some(e => ["read", "write", "pread64", "pwrite64", "fsync", "fdatasync"].includes(e.name) && e.slow))
             suggestions.push("核对文件描述符类型和同期块设备延迟，管道或套接字等待也可能造成读写缓慢。");
-        if (entries.some(e => ["epoll_wait", "epoll_pwait", "poll", "ppoll"].includes(e.name) && e.slow))
+        if (entries.some(e => ["epoll_wait", "epoll_pwait", "epoll_pwait2", "poll", "ppoll"].includes(e.name) && e.slow))
             suggestions.push("核对事件循环是否正常空闲，等待事件本身不足以支持增加 CPU 配额。");
         const sleep = ["clock_nanosleep", "nanosleep"];
         if (entries.some(e => e.slow && sleep.includes(e.name)))

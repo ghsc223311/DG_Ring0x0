@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import "./ebpf-interpretation.test.js";
 import assert from "node:assert/strict";
 import { classify, distribution, History } from "../src/core/ebpf.js";
 import { compare, parseProcess } from "../src/core/ebpfProc.js";
@@ -80,6 +81,11 @@ test("CPU Agent loads eBPF guidance alongside the existing cgroup skill", async 
     assert.match(config.systemPrompt, /name: ebpf-diagnostics/);
     assert.match(config.systemPrompt, /name: cgroup-v1-cpu/);
     assert.match(config.systemPrompt, /not_requested/);
+    assert.match(config.systemPrompt, /反复 EAGAIN 也不是死锁特征码/);
+    assert.match(config.systemPrompt, /不能推出 95%/);
+    assert.match(config.systemPrompt, /不可中断睡眠/);
+    assert.match(config.systemPrompt, /get_cgroup_cpu_stats/);
+    assert.match(config.systemPrompt, /只读诊断不得调用写入工具/);
     assert.ok(config.tools.some(tool => tool.name === "get_ebpf_metrics"));
 });
 

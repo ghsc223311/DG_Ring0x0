@@ -1,9 +1,9 @@
-import { spawn, execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { release } from "node:os";
 import { createInterface } from "node:readline";
 import { collectorBinary as binary, History, moduleNames, summarize } from "./core/ebpf.js";
-import { compare, snapshot } from "./core/ebpfProc.js";
+import { createSampler } from "./core/ebpfSampler.js";
 import { describeCollector } from "./core/syscall.js";
 import { explainSlowCall } from "./core/syscallErrors.js";
 
@@ -79,8 +79,6 @@ async function main() {
     if (!linux) throw new Error("eBPF requires Linux");
     if (action === "pipe" && args.length) throw new Error("Pass sampling options to the native collector");
     const settings = options(args);
-    const hz = Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" }).trim());
-    if (!Number.isFinite(hz) || hz <= 0) throw new Error("Invalid CLK_TCK");
     if (action === "watch" && !built) throw new Error("Build with make -C ebpf first");
     const history = new History<ReturnType<typeof summarize>>();
     const child = action === "watch" ? spawn(binary, [String(settings.pid), String(settings.seconds), ...settings.modules],
@@ -90,8 +88,7 @@ async function main() {
         child.once("close", (code, signal) => resolve(code ?? (signal === "SIGINT" ? 0 : 1)));
     });
     const input = createInterface({ input: child?.stdout ?? process.stdin, terminal: false });
-    let pid = 0, io = false, status = false;
-    let before: ReturnType<typeof snapshot> | undefined;
+    let sampler: ReturnType<typeof createSampler> | undefined;
     function replay(seconds: number) {
         const rows = history.recent(seconds, Number(process.hrtime.bigint() / 1000000n));
         emit({ event: "history", seconds, count: rows.length, samples: rows });
@@ -112,27 +109,21 @@ async function main() {
         for await (const line of input) {
             const frame = JSON.parse(line);
             if (frame.event === "status") {
-                if (status || !Number.isInteger(frame.pid) || frame.pid < 0) throw new Error("Invalid collector status");
-                status = true;
-                pid = frame.pid;
-                io = frame.io === "active";
+                if (sampler || !Number.isInteger(frame.pid) || frame.pid < 0) throw new Error("Invalid collector status");
+                sampler = createSampler(frame.pid, frame.io === "active", true);
                 emit({ ...describeCollector(frame), readerPid: process.pid });
                 if (!moduleNames.some(m => frame[m] === "active")) process.exitCode = 1;
-            } else if (!status) throw new Error("Missing collector status");
-            else if (frame.event === "baseline") before = snapshot(io);
+            } else if (!sampler) throw new Error("Missing collector status");
+            else if (frame.event === "baseline") sampler(frame);
             else if (frame.event === "sample") {
-                if (!before || !Number.isSafeInteger(frame.monoMs) || !(frame.intervalMs > 0))
-                    throw new Error("Invalid collector interval");
-                const after = snapshot(io);
-                const row = summarize(frame, compare(before, after, pid, hz));
-                before = after;
+                const row = summarize(frame, sampler(frame)!);
                 history.add(row);
                 emit(row);
             } else if (frame.event === "slow_syscall") emit(explainSlowCall(frame));
             else if (frame.event === "thread" || frame.event === "target_exit") emit(frame);
             else throw new Error("Invalid collector event");
         }
-        if (!status) throw new Error("Collector returned no status");
+        if (!sampler) throw new Error("Collector returned no status");
         finished = true;
     } finally {
         commands?.close();

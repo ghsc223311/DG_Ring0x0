@@ -59,6 +59,9 @@ async function exercise() {
             assert.equal(row.disk.count, row.io.requests);
             assert.ok(row.proc.cores.length > 0);
             assert.equal(row.proc.target.pid, process.pid);
+            assert.ok(row.proc.affinity.leaderAllowedCpuCount > 0);
+            assert.equal(typeof row.proc.aligned, "boolean");
+            assert.equal(row.targetWait.thresholds[2].atLeastUs, 8192);
             assert.equal(row.syscallAnalysis.scope, "target");
         }
         for (const [code] of await closed) assert.equal(code, 0);

@@ -29,14 +29,21 @@ export function explainSlowCall<T extends { name: string; kernelError: number }>
     if (restart) return { ...frame, returnKind: "restart", errorName: restart,
         errorMeaning: "内核内部重启标记，单独计入 restarts，不能据此判断最终返回结果。" };
     if (code === 0) return { ...frame, returnKind: "success", errorName: "SUCCESS",
-        errorMeaning: "未观察到错误返回。" };
+        errorMeaning: "未观察到错误返回。",
+        interpretation: ["poll", "ppoll", "epoll_wait", "epoll_pwait", "epoll_pwait2"].includes(frame.name)
+            ? "超时通常返回 0，事件就绪返回正数。采集器未保留非负返回值，无法区分这两种情况。"
+            : undefined };
 
     const mapped = errors.get(code);
     let interpretation: string | undefined;
     if (frame.name === "futex" && code === 110)
-        interpretation = "定时等待到期可能符合预期，不能单凭超时认定死锁或锁竞争。";
+        interpretation = "本次定时等待到期，可能符合预期。无法据此确认或排除死锁、活锁或业务停滞。";
     else if (frame.name === "futex" && code === 11)
-        interpretation = "等待条件可能已变化，不代表资源耗尽。";
+        interpretation = "等待条件可能已变化。反复 EAGAIN 也不是死锁特征码，无法判断业务进展。";
+    else if (frame.name === "connect" && (code === 115 || code === 11))
+        interpretation = code === 115
+            ? "非阻塞连接通常仍在进行，最终结果需结合后续 SO_ERROR 判断。"
+            : "非阻塞 UNIX 域连接等场景可能返回 EAGAIN，当前未采集地址族，无法判定最终结果。";
     else if (code === 11 || code === 115)
         interpretation = "非阻塞操作可能正常返回此码，需结合调用方式判断。";
 
