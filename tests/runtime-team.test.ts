@@ -5,7 +5,56 @@ import assert from "node:assert/strict";
 import type { AgentConfig } from "../src/core/runtime.js";
 import { policyCheck } from "../src/policy/guard.js";
 import { diagnose } from "../cmd/runtime/team.js";
+import { cpuDiagnostics } from "../src/agents/cpu.js";
+import { getEbpfMetrics } from "../src/tools/ebpf.js";
 import { processControls, totals } from "../src/tools/diagnostics.js";
+
+test("one-shot eBPF adds only the read-only CPU tool and its Skill", async () => {
+    const normal = await cpuDiagnostics();
+    const extended = await cpuDiagnostics(true);
+    const names = normal.tools.map(t => t.name);
+    assert.ok(!names.includes("get_ebpf_metrics"));
+    assert.deepEqual(extended.tools.map(t => t.name), [...names, "get_ebpf_metrics"]);
+    assert.match(extended.systemPrompt, /ETIMEDOUT/);
+    for (const role of ["memory", "network", "security", "supervisor"] as const)
+        assert.throws(() => policyCheck(role, "get_ebpf_metrics"));
+});
+
+test("team restricts eBPF to explicit CPU requests and reports missing evidence",
+    { skip: process.platform !== "linux" }, async t => {
+    let code = "OK";
+    const probe = t.mock.method(getEbpfMetrics, "execute", async () => ({
+        content: [{ type: "text", text: code }], details: { code }
+    }));
+    const callers: string[] = [];
+    async function model(config: AgentConfig) {
+        if (config.name === "Supervisor Agent") {
+            const { details } = await config.tools[0].execute("batch",
+                { cpu: "PID 42", memory: "mem", network: "net", security: "sec" },
+                undefined, undefined, {} as never);
+            if (code !== "OK") assert.deepEqual((details as { ebpfIssues: string[] }).ebpfIssues, [code]);
+        } else {
+            for (const tool of config.tools) {
+                const probeTool = tool.name === "get_ebpf_metrics";
+                if (probeTool) callers.push(config.name);
+                await tool.execute("test", probeTool ? { pid: 42 } : {}, undefined, undefined, {} as never);
+            }
+        }
+        return "report";
+    }
+    const auto = await diagnose("check", () => {}, model, { observations: "sample", instructions: "check" });
+    assert.equal(auto.partial, false);
+    assert.equal(probe.mock.callCount(), 0);
+    const run = () => diagnose("PID 42", () => {}, model, { ebpf: true });
+    assert.equal((await run()).partial, false);
+    code = "PERMISSION_DENIED";
+    const limited = await run();
+    assert.deepEqual(limited.failed, []);
+    assert.equal(limited.partial, true);
+    assert.deepEqual(limited.ebpfIssues, [code]);
+    assert.deepEqual(callers, ["CPU Agent", "CPU Agent"]);
+    assert.equal(probe.mock.callCount(), 2);
+});
 
 test("no cross-role delegation or writes for new specialists", () => {
     assert.throws(() => policyCheck("network", "get_security_status"));

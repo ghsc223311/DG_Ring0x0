@@ -7,6 +7,7 @@ import { readFile } from "node:fs/promises";
 import { runAgent } from "../core/runtime.js";
 import { cpuV2Tools, cpuTools, diagnosticCpuTools } from "../tools/registry.js";
 import { getCpuUsage, getLoadAverage } from "../tools/cpu.js";
+import { getEbpfMetrics } from "../tools/ebpf.js";
 
 const v2Skill = () => readFile(new URL("../../skills/cgroup-v2-cpu/SKILL.md", import.meta.url), "utf8");
 
@@ -23,6 +24,7 @@ export async function v2CpuConfig(confirm?: ConfirmLimit) {
 }
 
 const cgroupSkillPath = new URL("../../skills/cgroup-v1-cpu/SKILL.md", import.meta.url);
+const ebpfSkillPath = new URL("../../skills/ebpf-diagnostics/SKILL.md", import.meta.url);
 
 export function diagnoseForegroundLatency(latencyMs: readonly number[]): Promise<string> {
     return runAgent({
@@ -61,6 +63,8 @@ Rules:
 - 使用现有工具收集真实的指标数据。
 - 严禁伪造系统数据。
 - 区分 CPU 利用率与平均负载。
+- 死锁和业务进展需要独立证据，不能从 errno 或低等待推断。阈值占比只引用 thresholds。优先对照同一窗口的每核、目标、亲和性及调度数据。只读诊断不得调用写入工具。
+- 用户询问 eBPF、系统调用、阻塞或内核函数耗时时调用 get_ebpf_metrics。有明确目标时传入对应 PID。只解释已采集的窗口，说明未挂载模块和数据缺口。系统调用耗时含调度等待，不能与嵌套耗时相加。不要将 futex 等待直接判定为锁竞争，不可据此自动调控或提权。
 - 用户询问后端选择或要求变更 CPU 策略时，先调用 plan_cpu_backend。只有用户明确接受 cgroup 作为替代路径，才将 allowCgroupFallback 设为 true。
 - 后端计划只描述候选路径。收到 blocked 或 confirmation_required 时，说明原因并停止写操作。使用 cgroup 工具前仍须确认用户授权、目标与范围。
 - sched_ext 试验由操作者运行；内核不支持或已有调度器时，解释阻塞原因。不要把 cgroup 配额或权重描述成已完成调度器试验。
@@ -72,19 +76,28 @@ Rules:
 - 必须实际调用工具；只能报告工具返回的数据，不能把操作计划描述为已执行。
 - 提供基于证据且简明扼要的结果。
 
-处理 cgroup v1 任务时，按下方 Skill 执行。上述规则优先。
+按任务使用对应 Skill，上述规则优先。解释 eBPF 数据时优先使用工具提供的状态含义和返回码解释。
+
+${ebpfSkill}
 
 ${cgroupSkill}
         `,
 
         tools: cpuTools
 
-    }, task);
+    };
 }
 
-export async function cpuDiagnostics() {
+export async function cpuAgent(task: string): Promise<string> {
+    console.log(`[CPU Agent] Task: ${task}`);
+    return runAgent(await cpuAgentConfig(), task);
+}
+
+export async function cpuDiagnostics(withEbpf = false) {
     const v2 = unifiedMount(await readFile("/proc/self/mountinfo", "utf8"));
     const skill = await readFile(new URL("../../skills/cpu-diagnostics/SKILL.md", import.meta.url), "utf8");
+    const extra = withEbpf ? "\n" + await readFile(ebpfSkillPath, "utf8") +
+        "\n此會話只使用列出的唯讀工具，無 cgroup 工具。依任務指定的 PID 與秒數採樣，未指定 PID 時用全系統模式。不可推測無法取得的數據。" : "";
     return {
         name: "CPU Agent", tools: v2 ? [...diagnosticCpuTools, getV2Cpu] : diagnosticCpuTools, isolated: true,
         systemPrompt: "你是 CPU Agent，依據下列 Skill 用唯讀工具取得實測證據。用使用者語言簡明回答。\n" + skill + (v2 ? "\n背景僅可使用 get_cgroup_v2_cpu 讀取管理根，無寫入權限。\n" + await v2Skill() : "")

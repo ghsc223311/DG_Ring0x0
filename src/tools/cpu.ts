@@ -91,7 +91,7 @@ export const getCpuUsage = defineTool({
 export const getLoadAverage = defineTool({
     name: "get_load_average",
     label: "系统平均负载",
-    description: "获取 Linux 系统过去 1 分钟、5 分钟和 15 分钟的平均负载，用于分析系统负载水平及变化趋势",
+    description: "读取 Linux 1、5、15 分钟平均负载，包含运行中、可运行和不可中断睡眠任务，不等同于 CPU 使用率或当前排队数量。",
     parameters: Type.Object({}),
 
     execute: async () => {

@@ -157,6 +157,19 @@ grep '"event":"auto_' .dg-runtime/runtime.log | tail -n 15
 ./agent.sh
 ~~~
 
+## 按需啟用唯讀 eBPF 診斷
+
+在支援 BTF 的 Linux x86-64 上安裝編譯工具及 libbpf 開發套件，於專案根目錄執行
+
+```bash
+npm run ebpf:build
+npm run ebpf:test
+sudo -v
+node tests/ebpf-live.mjs --sudo
+```
+
+配置好模型後，可在有探針掛載權限的環境執行 `./agent.sh --ebpf "採樣 3 秒，分析 PID 3782 的 CPU 競爭和慢系統呼叫"`。請換成仍在執行的 PID。此選項只在單次任務中給 CPU Agent 增加唯讀工具。資料不完整時檢查 `tool_result` 的狀態碼與限制，程序會以 2 結束。普通四 Agent 任務與自動調度保持原有工具集。互動模式可直接詢問 CPU Agent 使用 eBPF。
+
 ## 多 Agent 調度決策對照
 
 在隔離 VM 配好 PI 模型後，可直接執行下列任一命令。下例會多次短暫切換全機調度器並呼叫模型。

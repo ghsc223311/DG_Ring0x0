@@ -7,7 +7,7 @@ import { createForegroundLatencyMonitor } from "../../src/core/foregroundLatency
 import { createSampler } from "./metrics.js";
 
 const { values } = parseArgs({ options: {
-    auto: { type: "boolean" }, task: { type: "string" },
+    auto: { type: "boolean" }, task: { type: "string" }, ebpf: { type: "boolean" },
     port: { type: "string", default: "8788" },
     stdin: { type: "boolean" }, diagnose: { type: "boolean" }
 } });
@@ -16,10 +16,12 @@ if (!Number.isInteger(port) || port < 0 || port > 65535 || !values.port?.trim())
     throw new Error("Expected --port 0..65535");
 }
 if (values.diagnose && !values.stdin) throw new Error("--diagnose requires --stdin");
+if (values.ebpf && (!values.task?.trim() || values.auto)) throw new Error("--ebpf requires a one-shot --task");
 
 if (values.task !== undefined) {
     if (!values.task.trim() || values.stdin || values.diagnose) throw new Error("Use --task with a non-empty task only");
-    const result = await diagnose(values.task, (event, data) => console.log(JSON.stringify({ event, ...data })));
+    const result = await diagnose(values.task, (event, data) => console.log(JSON.stringify({ event, ...data })),
+        undefined, values.ebpf ? { ebpf: true } : undefined);
     console.log(JSON.stringify({ event: "diagnosis_completed", result }));
     if (result.partial) process.exitCode = 2;
 } else {

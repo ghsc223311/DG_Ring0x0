@@ -31,6 +31,7 @@ import {
 } from "./memory.js";
 
 import { getSchedExtStatus } from "./schedExt.js";
+import { getEbpfMetrics } from "./ebpf.js";
 import { planCpuBackend } from "./cpuBackend.js";
 
 export const cpuTools = [
@@ -39,6 +40,7 @@ export const cpuTools = [
     getCpuUsage,
     getLoadAverage,
     getSchedExtStatus,
+    getEbpfMetrics,
     planCpuBackend,
 
     // Cgroup 環境與進程查詢
