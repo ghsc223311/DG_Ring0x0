@@ -1,5 +1,4 @@
 import { test } from "node:test";
-import "./ebpf-interpretation.test.js";
 import assert from "node:assert/strict";
 import { classify, distribution, History } from "../src/core/ebpf.js";
 import { compare, parseProcess } from "../src/core/ebpfProc.js";

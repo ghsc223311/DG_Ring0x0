@@ -1,0 +1,7 @@
+{
+  "supervisor": "每個子任務限一句話，只分派工具支援的項目：CPU 核數、使用率、平均負載和 sched_ext，記憶體容量、交換區和換頁，非回環流量、TCP 和 socket，SELinux、ASLR、核心與 Agent 自身進程限制。get_runtime_controls 只描述 Agent 自身，工作負載 PID 的安全限制未知。無 shell、不可執行命令。遠端補全延遲與主機指標的採樣時刻不同。比較各組證據，分開描述觀察、假設與尚待驗證的原因。僅建議可回復的下一步，不執行變更。",
+  "cpu": "區分使用率與負載。短時間全機平均不能排除單核瓶頸，不能僅憑卡頓切換調度器。",
+  "memory": "依據 MemAvailable 判斷容量餘裕。沒有換頁及 PSI 資料時不能斷言發生記憶體壓力。",
+  "network": "只取一筆，勿重複呼叫。比較同一採樣區間收發量及錯誤和丟包增量。主機介面計數無法證明 SSH 往返延遲，遠端 clangd 內部計時也不等於網路延遲。",
+  "security": "核對本機 SELinux、ASLR、核心限制及 Agent 自身限制。get_runtime_controls 的 NoNewPrivs 和 Seccomp 僅屬於回傳的 Agent PID，工作負載 PID 的限制未知。null 表示未知，不推斷系統整體安全或卡頓原因，不建議停用安全機制。"
+}

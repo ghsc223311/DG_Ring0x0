@@ -2,8 +2,9 @@
 import { readFile } from "node:fs/promises";
 
 import { runAgent } from "../core/runtime.js";
-import { cpuTools } from "../tools/registry.js";
+import { cpuTools, diagnosticCpuTools } from "../tools/registry.js";
 import { getCpuUsage, getLoadAverage } from "../tools/cpu.js";
+import { getEbpfMetrics } from "../tools/ebpf.js";
 
 const cgroupSkillPath = new URL("../../skills/cgroup-v1-cpu/SKILL.md", import.meta.url);
 const ebpfSkillPath = new URL("../../skills/ebpf-diagnostics/SKILL.md", import.meta.url);
@@ -70,4 +71,14 @@ ${cgroupSkill}
 export async function cpuAgent(task: string): Promise<string> {
     console.log(`[CPU Agent] Task: ${task}`);
     return runAgent(await cpuAgentConfig(), task);
+}
+
+export async function cpuDiagnostics(withEbpf = false) {
+    const skill = await readFile(new URL("../../skills/cpu-diagnostics/SKILL.md", import.meta.url), "utf8");
+    const extra = withEbpf ? "\n" + await readFile(ebpfSkillPath, "utf8") +
+        "\n此會話只使用列出的唯讀工具，無 cgroup 工具。依任務指定的 PID 與秒數採樣，未指定 PID 時用全系統模式。不可推測無法取得的數據。" : "";
+    return {
+        name: "CPU Agent", tools: withEbpf ? [...diagnosticCpuTools, getEbpfMetrics] : diagnosticCpuTools, isolated: true,
+        systemPrompt: "你是 CPU Agent，依據下列 Skill 用唯讀工具取得實測證據。用使用者語言簡明回答。\n" + skill + extra
+    };
 }

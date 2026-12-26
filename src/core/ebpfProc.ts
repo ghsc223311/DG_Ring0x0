@@ -53,7 +53,8 @@ export function snapshot(io: boolean, onlyPid?: number, targetPid = onlyPid) {
     for (const match of stat.matchAll(/^cpu(\d+)\s+([\d ]+)$/gm)) {
         const ticks = match[2].trim().split(/\s+/).slice(0, 8).map(Number);
         const total = ticks.reduce((a, b) => a + b, 0);
-        cores.set(Number(match[1]), { total, busy: total - ticks[3] - ticks[4] });
+        // Match the runtime dashboard on VMs. Steal time is unavailable to the guest.
+        cores.set(Number(match[1]), { total, busy: total - ticks[3] - ticks[4] - (ticks[7] ?? 0) });
     }
     const running = stat.match(/^procs_running (\d+)/m);
     const processes = new Map<number, NonNullable<ReturnType<typeof parseProcess>>>();

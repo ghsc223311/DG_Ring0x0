@@ -6,6 +6,8 @@ import { createRuntime } from "../core/runtime.js";
 import { policyCheck } from "../policy/guard.js";
 
 import { cpuAgent, diagnoseForegroundLatency } from "./cpu.js";
+import { networkAgent } from "./network.js";
+import { securityAgent } from "./security.js";
 import { memoryAgent } from "./memory.js";
 
 export function dispatchForegroundLatency(latencyMs: readonly number[]) {
@@ -75,6 +77,19 @@ const delegateMemory = defineTool({
     }
 });
 
+function delegateSpecialist(role: "network" | "security", description: string, agent: (task: string) => Promise<string>) {
+    const name = "delegate_" + role;
+    return defineTool({
+        name, label: role + " Agent", description,
+        parameters: Type.Object({ task: Type.String({ minLength: 1 }) }),
+        execute: async (_id, params) => {
+            policyCheck("supervisor", name);
+            const text = await agent(params.task);
+            return { content: [{ type: "text", text }], details: {} };
+        }
+    });
+}
+
 export async function createSupervisor() {
 
     return createRuntime({
@@ -94,6 +109,8 @@ DG_Ring0x0 是一个自适应的 Linux 资源管理框架。
 可用的专业智能体：
 - CPU Agent
 - Memory Agent
+- Network Agent（介面流量、TCP 和 socket 唯讀診斷）
+- Security Agent（本機核心防護與進程限制唯讀核對）
 
 Rules:
 - 将资源分析任务委托给专业代理。
@@ -117,7 +134,9 @@ Rules:
 
         tools: [
             delegateCpu,
-            delegateMemory
+            delegateMemory,
+            delegateSpecialist("network", "委派本機網路診斷", networkAgent),
+            delegateSpecialist("security", "委派本機安全設定檢查", securityAgent)
         ]
     });
 }

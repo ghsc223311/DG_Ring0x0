@@ -1,6 +1,7 @@
 
 const permissions: Record<string, string[]> = {
     supervisor: [
+        "delegate_network", "delegate_security", "read_knowledge",
         "delegate_cpu",
         "delegate_memory"
     ],
@@ -40,8 +41,10 @@ const permissions: Record<string, string[]> = {
         "restore_cgroup_policy"
     ],
 
+    network: ["get_network_delta", "get_socket_summary", "get_tcp_stats"],
+    security: ["get_security_status", "get_kernel_restrictions", "get_runtime_controls"],
     memory: [
-        "get_memory_info"
+        "get_memory_info", "get_swap_info", "get_paging_delta"
     ]
 };
 
