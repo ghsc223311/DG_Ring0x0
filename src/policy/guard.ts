@@ -13,6 +13,10 @@ const permissions: Record<string, string[]> = {
         "get_sched_ext_status",
         "plan_cpu_backend",
         // Cgroup 查詢
+        "detect_cgroup_v2",
+        "get_cgroup_v2_cpu",
+        "get_process_cgroup_v2",
+        "trial_cgroup_v2_cpu",
         "detect_cgroup",
         "list_cgroups",
         "list_processes",

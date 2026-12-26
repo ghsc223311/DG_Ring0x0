@@ -89,7 +89,7 @@ test("each diagnostic Skill loads and every scoped probe passes policy on Linux"
         return "ok";
     });
     assert.deepEqual(result.failed, []);
-    assert.equal(tools.size, 13);
+    assert.equal(tools.size, tools.has("get_cgroup_v2_cpu") ? 14 : 13);
     assert.equal(skills.size, 4);
 });
 
@@ -98,4 +98,44 @@ test("runtime controls identify the observing Agent, independent of workload PID
     const result = await processControls.execute("self", {}, undefined, undefined, {} as never);
     assert.equal((result.details as { pid: number }).pid, process.pid);
     assert.equal((result.details as { scope: string }).scope, "agent_self");
+});
+
+test("cgroup v2 Skill and tools are scoped to the CPU agent", async () => {
+    const { v2CpuConfig, cpuDiagnostics } = await import("../src/agents/cpu.js");
+    const { unifiedMount } = await import("../src/tools/cgroupV2.js");
+    assert.equal(unifiedMount("1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw"), true);
+    assert.equal(unifiedMount("1 0 0:1 / /sys/fs/cgroup rw - cgroup cgroup rw,cpu"), false);
+    const config = await v2CpuConfig();
+    assert.match(config.systemPrompt, /name: cgroup-v2-cpu/);
+    const names = config.tools.map(t => t.name);
+    for (const name of ["detect_cgroup_v2", "get_cgroup_v2_cpu", "get_process_cgroup_v2", "trial_cgroup_v2_cpu"]) {
+        assert.ok(names.includes(name));
+        policyCheck("cpu", name);
+        assert.throws(() => policyCheck("network", name));
+    }
+    assert.ok(!names.includes("attach_process"));
+    assert.ok(!(await cpuDiagnostics()).tools.some(t => t.name === "trial_cgroup_v2_cpu"));
+});
+
+test("cgroup v2 reads CPU counters, distinguishes missing limits and rejects unsafe parameters", async t => {
+    const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { cpuState, trialV2, getV2Process, inspectV2 } = await import("../src/tools/cgroupV2.js");
+    const dir = await mkdtemp(tmpdir() + "/dg-v2-");
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await writeFile(dir + "/cpu.stat", "usage_usec 200\nnr_throttled 3\n");
+    assert.equal((await cpuState(dir)).max, null);
+    await writeFile(dir + "/cpu.max", "50000 100000\n");
+    await writeFile(dir + "/cpu.weight", "100\n");
+    const data = await cpuState(dir);
+    assert.equal(data.max, "50000 100000");
+    assert.equal(data.weight, "100");
+    assert.equal(data.stat?.nr_throttled, 3);
+    assert.equal(data.pressure, null);
+    const trial = (percent: number, weight: number) =>
+        trialV2.execute("test", { percent, weight }, undefined, undefined, {} as never);
+    await assert.rejects(trial(0, 100), /Invalid CPU limits/);
+    await assert.rejects(trial(50, 10001), /Invalid CPU limits/);
+    await assert.rejects(getV2Process.execute("test", { pid: -1 }, undefined, undefined, {} as never), /Invalid PID/);
+    if (!(await inspectV2()).mounted) await assert.rejects(trial(50, 100), /delegated/);
 });

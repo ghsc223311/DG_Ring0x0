@@ -1,9 +1,20 @@
+import { unifiedMount, getV2Cpu } from "../tools/cgroupV2.js";
+import { parseCpuMounts } from "../policy/cgroup-root.js";
 
 import { readFile } from "node:fs/promises";
 
 import { runAgent } from "../core/runtime.js";
-import { cpuTools, diagnosticCpuTools } from "../tools/registry.js";
+import { cpuV2Tools, cpuTools, diagnosticCpuTools } from "../tools/registry.js";
 import { getCpuUsage, getLoadAverage } from "../tools/cpu.js";
+
+const v2Skill = () => readFile(new URL("../../skills/cgroup-v2-cpu/SKILL.md", import.meta.url), "utf8");
+
+export async function v2CpuConfig() {
+    return {
+        name: "CPU Agent", tools: cpuV2Tools, isolated: true,
+        systemPrompt: "你是 CPU Agent，依照工具實測結果回報，未授權時只能讀取。\n" + await v2Skill()
+    };
+}
 
 const cgroupSkillPath = new URL("../../skills/cgroup-v1-cpu/SKILL.md", import.meta.url);
 
@@ -23,6 +34,8 @@ export async function cpuAgent(
 ): Promise<string> {
 
     console.log(`[CPU Agent] Task: ${task}`);
+    const mounts = await readFile("/proc/self/mountinfo", "utf8");
+    if (unifiedMount(mounts) && !parseCpuMounts(mounts).length) return runAgent(await v2CpuConfig(), task);
     const cgroupSkill = await readFile(cgroupSkillPath, "utf8");
 
     return runAgent({
@@ -65,9 +78,10 @@ ${cgroupSkill}
 }
 
 export async function cpuDiagnostics() {
+    const v2 = unifiedMount(await readFile("/proc/self/mountinfo", "utf8"));
     const skill = await readFile(new URL("../../skills/cpu-diagnostics/SKILL.md", import.meta.url), "utf8");
     return {
-        name: "CPU Agent", tools: diagnosticCpuTools, isolated: true,
-        systemPrompt: "你是 CPU Agent，依據下列 Skill 用唯讀工具取得實測證據。用使用者語言簡明回答。\n" + skill
+        name: "CPU Agent", tools: v2 ? [...diagnosticCpuTools, getV2Cpu] : diagnosticCpuTools, isolated: true,
+        systemPrompt: "你是 CPU Agent，依據下列 Skill 用唯讀工具取得實測證據。用使用者語言簡明回答。\n" + skill + (v2 ? "\n背景僅可使用 get_cgroup_v2_cpu 讀取管理根，無寫入權限。\n" + await v2Skill() : "")
     };
 }

@@ -1,6 +1,6 @@
 # DG_Ring0x0
 
-面向 openEuler 的資源管理 Agent，適用於 OS Competition 2026。Supervisor 委派 CPU、記憶體、網路及安全診斷，資源控制使用 cgroup v1，sched_ext 用於調度器試驗。
+面向 openEuler 的資源管理 Agent，適用於 OS Competition 2026。Supervisor 委派 CPU、記憶體、網路及安全診斷，支援 cgroup v1 管理與 v2 CPU 診斷及短測，sched_ext 用於調度器試驗。
 
 ## 系統架構
 
@@ -44,6 +44,21 @@ curl -fsS http://127.0.0.1:8788/api/status
 - 自訂接口使用 OpenAI Chat Completions，填 Base URL、模型 ID 和獨立金鑰。遠端限 HTTPS，本機可用 HTTP。模型須支援串流和工具呼叫。PI 供應商模板 `config/openai-compatible.json` 預設採用 32K 上下文及 4096 輸出上限，請先確認接口能力。請只使用可信接口，模型會收到診斷資料。
 - 設定保存在專案根目錄 `.dg-model.env`，權限 600，使用明文並由 Git 忽略。請勿分享。設定時只做本機檢查，不驗證遠端金鑰及額度。
 - 專案設定優先於 PI，適用於 CLI、背景服務和決策測試。已啟動的 CLI 請重新開啟。背景服務會在建立新 Agent 時讀取設定，建議等本輪結束再切換，並執行 `./restart.sh`。獨立的 `npm run pi` 仍由 PI 管理。
+
+### cgroup v2 CPU 工具
+
+`./agent.sh` 優先使用既有的 v1 CPU 掛載。主機只有統一階層（`/sys/fs/cgroup` 的檔案系統為 `cgroup2`）時，CPU Agent 載入 `skills/cgroup-v2-cpu/SKILL.md`。此模式不初始化 v1 管理根，也不使用 v1 配額或遷移工具。
+
+| 工具 | 用途 |
+| --- | --- |
+| `detect_cgroup_v2` | 檢查掛載、控制器、子組啟用狀態和試驗條件 |
+| `get_cgroup_v2_cpu` | 讀取管理根的 cpu.max、cpu.weight、cpu.stat 和 cpu.pressure |
+| `get_process_cgroup_v2` | 查詢 PID 的統一階層歸屬 |
+| `trial_cgroup_v2_cpu` | 設定臨時子組配額和權重，回讀驗證，自建一秒測試進程，退出後移除子組 |
+
+未設定 `DG_CGROUP_V2_ROOT` 時只能讀取。短測需在 `.env` 指定已委派的可寫子目錄，其 `cgroup.subtree_control` 已包含 `cpu`。工具不修改父組、不搬移既有進程。背景多 Agent 診斷只加入管理根查詢，無短測權限。
+
+可在互動 CLI 詢問「檢查 v2 CPU 配額和限流統計」。確認具備條件後，可要求「在臨時組測試 50% 單核配額、權重 100，回報結果和清理狀態」。單組短測只驗證權重回讀，不代表已量測同級競爭效果。
 
 ### 背景調度
 
