@@ -2,6 +2,11 @@
 
 面向 openEuler 的資源管理 Agent，適用於 OS Competition 2026，亦支援 WSL2 上的 Ubuntu 環境。Supervisor 委派 CPU、記憶體、網路及安全診斷，支援 cgroup v1 管理與 v2 CPU 診斷、短測及既有 PID 的限時與持續配額管理，並透過 sched_ext 進行調度器試驗。
 
+## 專案演示與文檔
+
+- [DG_Ring0x0 專案演示影片（百度網盤）](https://pan.baidu.com/s/12QceagwftkwbnPjxhBUrHg?pwd=4c4n)，提取碼 `4c4n`
+- 研發過程文檔（[PDF](DG_Ring0x0_研发过程文档.pdf) · [Word](DG_Ring0x0_研发过程文档.docx)）
+
 ## 系統流程圖
 
 ![DG_Ring0x0 背景負載感知](image/DG_Ring0x0_04.png)
